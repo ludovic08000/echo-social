@@ -40,6 +40,7 @@ vi.mock('framer-motion', async () => {
 
 import Onboarding from '../Onboarding';
 import AuthConfirm from '../AuthConfirm';
+import { PublicOnlyRoute } from '@/components/ProtectedRoute';
 import { signupProfileMetadata } from '@/lib/onboardingPreferences';
 
 const choices = { interests: ['science', 'education', 'music'], aiName: 'Zeus' };
@@ -47,18 +48,19 @@ function LoginDestination() {
   const location = useLocation();
   return <p data-next={(location.state as { from?: string })?.from}>Connexion de test</p>;
 }
-function open(path = '/onboarding', strict = false) {
-  return render(createElement(strict ? StrictMode : Fragment, null,
+function tree(path = '/onboarding', strict = false) {
+  return createElement(strict ? StrictMode : Fragment, null,
     <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/onboarding" element={<Onboarding />} />
         <Route path="/auth/confirm" element={<AuthConfirm />} />
-        <Route path="/login" element={<LoginDestination />} />
+        <Route path="/login" element={<PublicOnlyRoute><LoginDestination /></PublicOnlyRoute>} />
         <Route path="/signup" element={<p>Inscription de test</p>} />
         <Route path="/feed" element={<p>Feed de test</p>} />
       </Routes>
-    </MemoryRouter>));
+    </MemoryRouter>);
 }
+const open = (path = '/onboarding', strict = false) => render(tree(path, strict));
 async function chooseThemes() {
   await screen.findByRole('heading', { name: "Qu'est-ce qui t'intéresse ?" });
   for (const name of ['Science', 'Éducation', 'Musique']) fireEvent.click(screen.getByRole('button', { name: new RegExp(name) }));
@@ -72,7 +74,7 @@ beforeEach(() => {
   mock.createdUser = null;
   mock.pending = false;
   mock.loading = false;
-  mock.getUser.mockResolvedValue({ data: { user: null } });
+  mock.getUser.mockImplementation(async () => ({ data: { user: mock.user }, error: null }));
   mock.signUp.mockImplementation(async (_email, _password, name, dob, preferences) => {
     mock.createdUser = { id: 'new-account', email: profile.email, email_confirmed_at: '2026-11-14', user_metadata: signupProfileMetadata(name, dob, preferences) };
     return { error: null };
@@ -168,6 +170,20 @@ describe('one interests screen for a signup', () => {
     open('/auth/confirm');
     await act(async () => { await vi.advanceTimersByTimeAsync(12500); });
     expect(screen.getByText('Connexion de test')).toHaveAttribute('data-next', '/onboarding');
+  });
+
+  it('resumes original choices after a cross-browser callback without a PKCE session, followed by login', async () => {
+    vi.useFakeTimers();
+    const view = open('/auth/confirm');
+    await act(async () => { await vi.advanceTimersByTimeAsync(12500); });
+    expect(screen.getByText('Connexion de test')).toHaveAttribute('data-next', '/onboarding');
+    sessionStorage.clear();
+    mock.user = { id: 'cross-browser', email_confirmed_at: '2026-11-14', user_metadata: signupProfileMetadata('Test Example', undefined, choices) };
+    vi.useRealTimers();
+    view.rerender(tree('/auth/confirm'));
+    await screen.findByRole('heading', { name: 'Retrouve tes amis' });
+    expect(screen.queryByRole('heading', { name: "Qu'est-ce qui t'intéresse ?" })).not.toBeInTheDocument();
+    expect(mock.client.account('cross-browser')).toMatchObject({ step: 2, topics: choices.interests });
   });
 
   it('retries a failed save without displaying the choices a second time', async () => {

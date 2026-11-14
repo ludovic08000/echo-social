@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useRef } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff, Phone } from 'lucide-react';
 import { useAuth } from '@/lib/auth';
@@ -30,6 +30,7 @@ export default function Signup() {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const submissionInFlight = useRef(false);
   const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [acceptedPrivacy, setAcceptedPrivacy] = useState(false);
   // Anti-bot honeypot (invisible field — bots fill it, humans don't)
@@ -53,7 +54,12 @@ export default function Signup() {
 
   const getDateOfBirth = (): Date | null => {
     if (!birthDay || !birthMonth || !birthYear) return null;
-    return new Date(Number(birthYear), Number(birthMonth) - 1, Number(birthDay));
+    const year = Number(birthYear);
+    const month = Number(birthMonth);
+    const day = Number(birthDay);
+    const date = new Date(year, month - 1, day);
+    if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+    return date;
   };
 
   // Common weak passwords blacklist
@@ -66,6 +72,7 @@ export default function Signup() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submissionInFlight.current) return;
 
     // Anti-bot: reject if honeypot is filled
     if (honeypot) {
@@ -93,7 +100,7 @@ export default function Signup() {
 
     const dateOfBirth = getDateOfBirth();
     if (!dateOfBirth) {
-      toast({ title: 'Date de naissance requise', description: 'Veuillez indiquer votre date de naissance.', variant: 'destructive' });
+      toast({ title: 'Date de naissance invalide', description: 'Veuillez indiquer une date de naissance valide.', variant: 'destructive' });
       return;
     }
 
@@ -151,52 +158,52 @@ export default function Signup() {
       }
     }
 
-    // Verify email domain exists (MX check)
+    // Une seule préparation du formulaire : le verrou couvre aussi la signature.
+    submissionInFlight.current = true;
     setIsLoading(true);
     try {
-      const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-      const anonKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
-      const verifyResp = await fetch(`${supabaseUrl}/functions/v1/verify-email-domain`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${anonKey}`, 'apikey': anonKey },
-        body: JSON.stringify({ email }),
-      });
-      const verifyData = await verifyResp.json();
-      if (!verifyData.valid) {
-        const reasons: Record<string, string> = {
-          invalid_format: 'Le format de l\'adresse e-mail est invalide.',
-          disposable_email: 'Les adresses e-mail jetables ne sont pas autorisées.',
-          no_mx_record: 'Ce domaine e-mail n\'existe pas ou ne peut pas recevoir de mails. Vérifiez l\'orthographe.',
-        };
-        toast({ title: 'Adresse e-mail invalide', description: reasons[verifyData.reason] || 'Cette adresse e-mail ne semble pas valide.', variant: 'destructive' });
-        setIsLoading(false);
+      try {
+        const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+        const anonKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+        const verifyResp = await fetch(`${supabaseUrl}/functions/v1/verify-email-domain`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${anonKey}`, 'apikey': anonKey },
+          body: JSON.stringify({ email }),
+        });
+        if (!verifyResp.ok) throw new Error('EMAIL_DOMAIN_UNAVAILABLE');
+        const verifyData = await verifyResp.json();
+        if (verifyData.valid !== true) {
+          const reasons: Record<string, string> = {
+            invalid_format: "Le format de l'adresse e-mail est invalide.",
+            disposable_email: 'Les adresses e-mail jetables ne sont pas autorisées.',
+            no_mx_record: "Ce domaine e-mail n'existe pas ou ne peut pas recevoir de mails. Vérifiez l'orthographe.",
+          };
+          toast({ title: 'Adresse e-mail invalide', description: reasons[verifyData.reason] || 'Cette adresse e-mail ne semble pas valide.', variant: 'destructive' });
+          return;
+        }
+      } catch {
+        toast({ title: 'Vérification impossible', description: 'Impossible de vérifier votre adresse e-mail. Veuillez réessayer.', variant: 'destructive' });
         return;
       }
-    } catch (verifyErr) {
-      // Fail-closed: block signup if domain verification service is unavailable
-      console.error('Email domain verification failed:', verifyErr);
-      toast({ title: 'Vérification impossible', description: 'Impossible de vérifier votre adresse e-mail. Veuillez réessayer.', variant: 'destructive' });
+
+      const signupData = {
+        email,
+        password,
+        name: `${firstName.trim()} ${lastName.trim()}`,
+        dateOfBirth: `${birthYear}-${birthMonth.padStart(2, '0')}-${birthDay.padStart(2, '0')}`,
+        phoneNumber: phoneNumber.trim(),
+      };
+      try {
+        const { storeSignupData } = await import('@/lib/signupIntegrity');
+        await storeSignupData(signupData);
+        navigate('/onboarding');
+      } catch {
+        toast({ title: 'Inscription non préparée', description: "Impossible de préparer l'inscription dans ce navigateur. Réessayez ; aucun compte n'a encore été créé.", variant: 'destructive' });
+      }
+    } finally {
+      submissionInFlight.current = false;
       setIsLoading(false);
-      return;
     }
-    setIsLoading(false);
-
-    // Store signup data in sessionStorage — account will be created after onboarding
-    const fullName = `${firstName.trim()} ${lastName.trim()}`;
-    const dobString = `${birthYear}-${birthMonth.padStart(2, '0')}-${birthDay.padStart(2, '0')}`;
-
-    const signupData = {
-      email,
-      password,
-      name: fullName,
-      dateOfBirth: dobString,
-      phoneNumber: phoneNumber.trim(),
-    };
-
-    // Use HMAC-signed storage to prevent tampering
-    const { storeSignupData } = await import('@/lib/signupIntegrity');
-    await storeSignupData(signupData);
-    navigate('/onboarding');
   };
 
   return (

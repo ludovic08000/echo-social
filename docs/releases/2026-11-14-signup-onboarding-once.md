@@ -32,15 +32,39 @@ ses étapes côté serveur.
 - Le bouton permettant de passer les thèmes a été retiré : le contrat serveur
   existant impose au moins trois thèmes pour finaliser l'inscription.
 
+## Revérification du formulaire et du lien e-mail
+
+Les tests supplémentaires ont d'abord reproduit huit échecs. Les corrections
+associées couvrent :
+
+- le verrou du formulaire jusqu'à la fin de la signature du brouillon, pour éviter
+  une seconde préparation pendant une sauvegarde lente ;
+- le rejet des dates impossibles, notamment un jour conservé après changement de
+  mois, avant tout appel de création de compte ;
+- l'affichage d'une erreur récupérable si la signature ou le stockage échoue,
+  avec nettoyage des écritures partielles du formulaire ;
+- la vérification de l'utilisateur auprès du service Auth avant d'afficher
+  « E-mail confirmé » ; l'absence de session ou une réponse perdue ne constitue
+  aucune preuve de refus ou de confirmation ;
+- la reprise après une erreur de lecture de l'onboarding, sans passer au feed par
+  défaut et sans proposer de recréer inutilement le compte ;
+- la destination identique du bouton Continuer et de la redirection automatique,
+  avec annulation des traitements et temporisations lorsque la page est quittée.
+
+La signature HMAC du brouillon est aussi exercée avec WebCrypto réel : aller-retour,
+mauvais mot de passe, modification du contenu, écriture partielle et stockage
+bloqué. Le format du brouillon et la cryptographie Aegis/Libsignal sont conservés.
+
 ## Validation
 
-- 20 tests ciblés : inscription puis confirmation dans un autre navigateur,
+- 39 tests ciblés : inscription puis confirmation dans un autre navigateur,
   confirmation sans session, session immédiatement ouverte, changement de compte,
   sauvegardes interrompues, nouvelle tentative, checkpoints concurrents, anciens
-  comptes, compte terminé et rafraîchissement d'authentification.
-- Suite complète au premier point de contrôle : 342 fichiers réussis, un ignoré ;
-  2 359 tests réussis, un ignoré. Les derniers cas supplémentaires et ajustements
-  du même parcours ont ensuite passé la suite ciblée finale de 20 tests.
+  comptes, compte terminé, rafraîchissement d'authentification, vérification Auth,
+  formulaire, contrôle du domaine e-mail et intégrité HMAC réelle.
+- Suite complète après revérification : 345 fichiers réussis, un ignoré ;
+  2 381 tests réussis, un ignoré. Le dernier scénario de continuité entre un lien
+  sans session PKCE et la connexion a ensuite passé la suite ciblée finale.
 - TypeScript et build de production : réussis. Les 37 tests d'approbation
   d'appareils, les six scénarios directionnels avec Libsignal WASM réel et les
   contrôles de séparation navigateur/serveur et d'artefacts publics passent.
@@ -58,6 +82,12 @@ dans le navigateur d'origine puis dans un autre navigateur : un seul choix des
 thèmes, reprise à « Retrouve tes amis », finalisation et thèmes présents dans les
 préférences du feed. Vérifier ensuite le commit réellement servi.
 
+Le client existant conserve `flowType: 'pkce'` et `detectSessionInUrl: true`.
+L'échange PKCE utilise le navigateur d'origine ; si le lien est ouvert ailleurs,
+une connexion peut être nécessaire avant de reprendre les choix stockés sur le
+compte. Ce chemin est testé avec le véritable composant de routage PublicOnlyRoute,
+sans désactiver PKCE ni recopier son secret entre navigateurs.
+
 ## Retour arrière
 
 Revenir au commit précédent du client par un revert du correctif et republier.
@@ -70,6 +100,8 @@ Ce retour réintroduit le doublon d'inscription ; le valider sur une préversion
 - [SDK Auth : création de compte et métadonnées](https://supabase.com/docs/reference/javascript/auth-signup)
 - [SDK : gestion des erreurs d'upsert](https://supabase.com/docs/reference/javascript/upsert)
 - [React : effets et réponses asynchrones](https://react.dev/reference/react/useEffect#fetching-data-with-effects)
+- [SDK Auth : vérification de l'utilisateur auprès du serveur](https://supabase.com/docs/reference/javascript/auth-getuser)
+- [PKCE : continuité et limites entre navigateurs](https://supabase.com/docs/guides/auth/sessions/pkce-flow)
 
 Ces références concernent le SDK utilisé par Lovable Cloud ; aucun projet
 Supabase distinct n'a été configuré.

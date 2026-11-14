@@ -67,17 +67,22 @@ export async function storeSignupData(data: SignupPayload): Promise<void> {
   // Store a hash of the password for verification (NOT the password itself)
   const passwordHash = await hashPassword(data.password, nonce);
 
-  sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ payload, signature, passwordHash }));
-  sessionStorage.setItem(NONCE_KEY, nonce);
+  try {
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ payload, signature, passwordHash }));
+    sessionStorage.setItem(NONCE_KEY, nonce);
+  } catch (error) {
+    // Ne jamais reprendre un formulaire signé avec un nonce d'une autre tentative.
+    clearSignupData();
+    throw error;
+  }
 }
 
 /** Load and verify signup data integrity. Returns null if tampered. Password must be re-provided. */
 export async function loadSignupData(password: string): Promise<SignupPayload | null> {
-  const raw = sessionStorage.getItem(STORAGE_KEY);
-  const nonce = sessionStorage.getItem(NONCE_KEY);
-  if (!raw || !nonce) return null;
-
   try {
+    const raw = sessionStorage.getItem(STORAGE_KEY);
+    const nonce = sessionStorage.getItem(NONCE_KEY);
+    if (!raw || !nonce) return null;
     const { payload, signature, passwordHash } = JSON.parse(raw);
 
     // Verify the password hash matches
@@ -107,14 +112,14 @@ export async function loadSignupData(password: string): Promise<SignupPayload | 
 
 /** Quick check: is there pending signup data (without verification) */
 export function hasSignupData(): boolean {
-  return sessionStorage.getItem(STORAGE_KEY) !== null;
+  try { return sessionStorage.getItem(STORAGE_KEY) !== null; } catch { return false; }
 }
 
 /** Load raw signup data (for display only — NO password included) */
 export function loadSignupDataRaw(): StoredSignupData | null {
-  const raw = sessionStorage.getItem(STORAGE_KEY);
-  if (!raw) return null;
   try {
+    const raw = sessionStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
     const { payload } = JSON.parse(raw);
     return JSON.parse(payload) as StoredSignupData;
   } catch {
@@ -123,6 +128,7 @@ export function loadSignupDataRaw(): StoredSignupData | null {
 }
 
 export function clearSignupData(): void {
-  sessionStorage.removeItem(STORAGE_KEY);
-  sessionStorage.removeItem(NONCE_KEY);
+  for (const key of [STORAGE_KEY, NONCE_KEY]) {
+    try { sessionStorage.removeItem(key); } catch { /* Le stockage peut être bloqué. */ }
+  }
 }
