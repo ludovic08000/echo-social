@@ -59,7 +59,7 @@ export default function AuthConfirm() {
         } else {
           // No session after polling — user confirmed but needs to log in
           setStatus('success');
-          setTimeout(() => navigate('/login?confirmed=1', { replace: true }), 2000);
+          setTimeout(() => navigate('/login?confirmed=1', { replace: true, state: { from: '/onboarding' } }), 2000);
         }
       } catch (err: any) {
         console.error('[AuthConfirm] Unexpected error:', err);

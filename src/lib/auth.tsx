@@ -5,6 +5,7 @@ import { generateFingerprint } from '@/hooks/useTrustAndSafety';
 import { startSessionGuard, stopSessionGuard } from '@/lib/sessionGuard';
 import { clearRecoveryFlag, detectAndStoreRecoveryFromHash, isRecoveryPending, setRecoveryFlag } from '@/lib/authRecovery';
 import { getSafeRedirectUrl } from '@/lib/urlUtils';
+import { signupProfileMetadata, type OnboardingPreferences } from '@/lib/onboardingPreferences';
 import {
   clearAccountKeySession,
   hasAccountMasterKeySession,
@@ -101,7 +102,7 @@ interface AuthContextType {
   loading: boolean;
   cryptoRestoring: boolean;
   loginSecurity: LoginSecurityState;
-  signUp: (email: string, password: string, name: string, dateOfBirth?: string) => Promise<{ error: Error | null }>;
+  signUp: (email: string, password: string, name: string, dateOfBirth?: string, preferences?: OnboardingPreferences) => Promise<{ error: Error | null }>;
   signIn: (email: string, password: string) => Promise<{ error: Error | null }>;
   signOut: () => Promise<void>;
   refreshLoginSecurity: () => Promise<void>;
@@ -478,7 +479,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => subscription.unsubscribe();
   }, [ensureLoginSecurity, updateLoginSecurity]);
 
-  const signUp = async (email: string, password: string, name: string, dateOfBirth?: string) => {
+  const signUp = async (email: string, password: string, name: string, dateOfBirth?: string, preferences?: OnboardingPreferences) => {
     const normalizedEmail = email.trim();
     const threatError = await inspectAuthThreat('auth.signup', `${normalizedEmail}|${name}`);
     if (threatError) return { error: threatError };
@@ -488,7 +489,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       password,
       options: {
         emailRedirectTo: getSafeRedirectUrl('/auth/confirm'),
-        data: { name, date_of_birth: dateOfBirth },
+        data: signupProfileMetadata(name, dateOfBirth, preferences),
       },
     });
     return { error };

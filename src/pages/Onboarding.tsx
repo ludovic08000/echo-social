@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import { useNavigate, Navigate } from 'react-router-dom';
-import { Sparkles, Check, Zap, ArrowRight, Users, Phone, Upload, FileText, Loader2, Eye, EyeOff, Lock } from 'lucide-react';
+import { Sparkles, Check, Zap, ArrowRight, Users, Phone, Upload, FileText, Loader2, Lock } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import BrandLogo from '@/components/BrandLogo';
@@ -13,7 +13,10 @@ import { useSendFriendRequest } from '@/hooks/useFriendships';
 import { UserAvatar } from '@/components/UserAvatar';
 import { MatchedContact } from '@/hooks/useContactSync';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { loadSignupDataRaw, loadSignupData, clearSignupData, hasSignupData, type StoredSignupData, type SignupPayload } from '@/lib/signupIntegrity';
+import { loadSignupDataRaw, loadSignupData, clearSignupData, hasSignupData, type StoredSignupData } from '@/lib/signupIntegrity';
+
+import { MIN_ONBOARDING_INTERESTS, parseOnboardingPreferences, type OnboardingPreferences } from '@/lib/onboardingPreferences';
+import { advanceOnboardingTo, persistOnboardingPreferences, resumeOnboarding } from '@/lib/onboardingProgress';
 
 type SignupData = StoredSignupData;
 
@@ -33,12 +36,12 @@ const INTERESTS = [
   { value: 'travel', label: 'Voyage', emoji: '✈️', color: 'border-sky-500/40 bg-sky-500/10 text-sky-300' },
 ];
 
-const MIN_INTERESTS = 3;
+const MIN_INTERESTS = MIN_ONBOARDING_INTERESTS;
 const AI_NAME_SUGGESTIONS = ['Zeus', 'Nova', 'Atlas', 'Luna', 'Aria', 'Echo', 'Orion', 'Pixel'];
 
 export default function Onboarding() {
   const navigate = useNavigate();
-  const { user, signUp } = useAuth();
+  const { user, signUp, loading: authLoading } = useAuth();
   const [step, setStep] = useState<'interests' | 'ai-name' | 'creating' | 'find-friends'>('interests');
   const [selected, setSelected] = useState<string[]>([]);
   const [aiName, setAiName] = useState('Zeus');
@@ -46,7 +49,12 @@ export default function Onboarding() {
   const [signupData, setSignupData] = useState<SignupData | null>(null);
   const [accountCreated, setAccountCreated] = useState(false);
   const [signupAttempted, setSignupAttempted] = useState(false);
-  const [integrityVerified, setIntegrityVerified] = useState(false);
+  const [isHydrating, setIsHydrating] = useState(true);
+  const [resumeError, setResumeError] = useState(false);
+  const [resumeAttempt, setResumeAttempt] = useState(0);
+  const creationInFlight = useRef(false);
+  const userId = user?.id;
+  const signupPreferencesKey = JSON.stringify(parseOnboardingPreferences(user?.user_metadata?.onboarding_preferences));
   const [passwordForSignup, setPasswordForSignup] = useState<string>('');
   const [showPasswordPrompt, setShowPasswordPrompt] = useState(false);
 
@@ -62,33 +70,35 @@ export default function Onboarding() {
   const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
   const hasPickerAPI = typeof navigator !== 'undefined' && !isIOS && 'contacts' in navigator && 'ContactsManager' in window;
 
-  // Load pending signup data OR restore server state for logged-in users
   useEffect(() => {
-    const raw = loadSignupDataRaw();
-    if (raw) {
-      setSignupData(raw);
-    } else if (user) {
-      // Already logged-in user — fetch server onboarding state to resume
-      supabase.rpc('get_onboarding_state', { _user_id: user.id } as any)
-        .then(({ data }: any) => {
-          if (!data) return;
-          const state = data as any;
-          if (state.onboarding_completed) {
-            navigate('/feed', { replace: true });
-            return;
-          }
-          const serverStep = state.onboarding_step ?? 0;
-          if (serverStep >= 2) setStep('find-friends');
-          else if (serverStep >= 1) setStep('ai-name');
-          else setStep('interests');
-        });
+    if (creationInFlight.current) return;
+    let cancelled = false;
+    setResumeError(false);
+    if (!userId) {
+      setSignupData(loadSignupDataRaw());
+      setIsHydrating(false);
+      return;
     }
-  }, [user, navigate]);
 
-  // If no signup data and no user, redirect to signup
-  if (!signupData && !user) {
-    if (!hasSignupData()) return <Navigate to="/signup" replace />;
-  }
+    setIsHydrating(true);
+    setSignupData(null);
+    void resumeOnboarding(userId, JSON.parse(signupPreferencesKey))
+      .then(({ state, preferences }) => {
+        if (cancelled) return;
+        if (state.onboarding_completed) {
+          navigate('/feed', { replace: true });
+          return;
+        }
+        if (preferences) {
+          setSelected(preferences.interests);
+          setAiName(preferences.aiName);
+        }
+        setStep(state.onboarding_step >= 2 ? 'find-friends' : state.onboarding_step >= 1 ? 'ai-name' : 'interests');
+      })
+      .catch(() => { if (!cancelled) setResumeError(true); })
+      .finally(() => { if (!cancelled) setIsHydrating(false); });
+    return () => { cancelled = true; };
+  }, [userId, signupPreferencesKey, navigate, resumeAttempt]);
 
   function normalizePhone(phone: string): string {
     let clean = phone.replace(/[\s\-().]/g, '');
@@ -192,32 +202,44 @@ export default function Onboarding() {
     );
   };
 
-  const handleInterestsDone = () => {
-    setStep('ai-name');
-  };
-
-  // After AI name → ask for password re-entry, then create account
-  const handleAiNameDone = async () => {
-    if (!aiName.trim()) {
-      toast({ title: 'Donne un nom à ton IA !', variant: 'destructive' });
-      return;
-    }
-
-    if (!signupData) {
-      // Already logged in user going through onboarding again
+  const handleInterestsDone = async () => {
+    if (selected.length < MIN_INTERESTS || isSubmitting) return;
+    setIsSubmitting(true);
+    try {
       if (user) {
         await savePreferences(user.id);
+        await advanceOnboardingTo(user.id, 1);
+      }
+      setStep('ai-name');
+    } catch {
+      toast({ title: 'Choix non enregistrés', description: 'Réessaie : tes thèmes restent sélectionnés.', variant: 'destructive' });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleAiNameDone = async (chosenName = aiName) => {
+    if (!chosenName.trim() || isSubmitting) return;
+    if (!signupData) {
+      if (!user) return;
+      setIsSubmitting(true);
+      try {
+        await savePreferences(user.id, { interests: selected, aiName: chosenName });
+        await advanceOnboardingTo(user.id, 2);
         setStep('find-friends');
+      } catch {
+        toast({ title: 'Choix non enregistrés', description: 'Réessaie pour continuer ton inscription.', variant: 'destructive' });
+      } finally {
+        setIsSubmitting(false);
       }
       return;
     }
-
-    // Show password prompt — password is NOT stored in sessionStorage
+    // Le mot de passe n'est jamais stocké dans le navigateur.
     setShowPasswordPrompt(true);
   };
 
   const handlePasswordSubmitAndCreate = async () => {
-    if (!signupData || !passwordForSignup) return;
+    if (!signupData || !passwordForSignup || creationInFlight.current) return;
 
     // Verify HMAC integrity with the re-entered password
     const verified = await loadSignupData(passwordForSignup);
@@ -226,11 +248,13 @@ export default function Onboarding() {
       setPasswordForSignup('');
       return;
     }
-    setIntegrityVerified(true);
+    if (creationInFlight.current) return;
     setShowPasswordPrompt(false);
 
-    // Show creating step
+    creationInFlight.current = true;
+    setIsSubmitting(true);
     setStep('creating');
+    let signupSucceeded = false;
 
     try {
       // Prevent duplicate signUp calls — if already attempted, redirect to login
@@ -240,13 +264,15 @@ export default function Onboarding() {
           description: 'Un lien de confirmation a déjà été envoyé à ' + signupData.email + '. Vérifiez votre boîte de réception (et les spams).',
         });
         clearSignupData();
-        navigate('/login', { replace: true });
+        navigate('/login', { replace: true, state: { from: '/onboarding' } });
         return;
       }
 
       // 1. Create account
       setSignupAttempted(true);
-      const { error } = await signUp(signupData.email, verified.password, signupData.name, signupData.dateOfBirth);
+      const { error } = await signUp(signupData.email, verified.password, signupData.name, signupData.dateOfBirth, {
+        interests: selected, aiName: aiName.trim(),
+      });
       if (error) {
         // Handle rate limit specifically
         if (error.message?.toLowerCase().includes('rate limit') || (error as any).status === 429) {
@@ -274,6 +300,8 @@ export default function Onboarding() {
         return;
       }
 
+      signupSucceeded = true;
+
       // 2. Wait for user to be available (email confirmation required)
       let attempts = 0;
       let newUser = null;
@@ -291,8 +319,11 @@ export default function Onboarding() {
           description: 'Un lien de confirmation vous a été envoyé à ' + signupData.email,
         });
         clearSignupData();
-        navigate('/login', { replace: true });
+        navigate('/login', { replace: true, state: { from: '/onboarding' } });
         return;
+      }
+      if (newUser.email?.trim().toLowerCase() !== verified.email.trim().toLowerCase()) {
+        throw new Error('La session a changé. Reconnecte-toi au compte que tu viens de créer.');
       }
 
       // 3. Save phone number
@@ -305,66 +336,34 @@ export default function Onboarding() {
       // 4. Save interests & AI name
       await savePreferences(newUser.id);
 
-      // 5b. Advance onboarding step server-side (step 0 → 1)
-      try {
-        await supabase.rpc('advance_onboarding_step', {
-          _user_id: newUser.id,
-          _expected_step: 0 as any,
-        });
-      } catch {}
-
-      // Clear pending data
+      await advanceOnboardingTo(newUser.id, 2);
       clearSignupData();
+      setSignupData(null);
       setAccountCreated(true);
-
       toast({ title: 'Compte créé ! 🎉' });
-
-      // Advance step 1 → 2 (entering find-friends)
-      try {
-        await supabase.rpc('advance_onboarding_step', {
-          _user_id: newUser.id,
-          _expected_step: 1 as any,
-        });
-      } catch {}
 
       setStep('find-friends');
     } catch (err: any) {
       toast({ title: 'Erreur', description: err.message, variant: 'destructive' });
-      setSignupAttempted(false);
+      if (signupSucceeded) {
+        clearSignupData();
+        setSignupData(null);
+        navigate('/login', { replace: true, state: { from: '/onboarding' } });
+        return;
+      } else {
+        setSignupAttempted(false);
+      }
       setStep('ai-name');
+    } finally {
+      creationInFlight.current = false;
+      setPasswordForSignup('');
+      setIsSubmitting(false);
     }
   };
 
-  const savePreferences = async (userId: string) => {
-    // Save interests
-    const rows = selected.map(interest => ({
-      user_id: userId,
-      interest_type: 'category',
-      interest_value: interest,
-      explicit: true,
-      weight: 1,
-    }));
-    try {
-      await supabase.from('user_interests').upsert(rows, { onConflict: 'user_id,interest_type,interest_value' } as any);
-    } catch {}
-
-    // Les choix déclarés au premier démarrage alimentent le même contrat que
-    // le panneau « Contenu » ; ils restent modifiables ensuite par l'utilisateur.
-    try {
-      await supabase.from('user_feed_preferences').upsert(
-        { user_id: userId, priority_topics: selected },
-        { onConflict: 'user_id' },
-      );
-    } catch {}
-
-    // Save AI companion name
-    const chosenName = aiName.trim() || 'Zeus';
-    try {
-      await supabase.from('zeus_user_settings').upsert(
-        { user_id: userId, custom_name: chosenName },
-        { onConflict: 'user_id' }
-      );
-    } catch {}
+  const savePreferences = async (userId: string, preferences: OnboardingPreferences = { interests: selected, aiName }) => {
+    await persistOnboardingPreferences(userId, preferences);
+    const chosenName = preferences.aiName.trim();
 
     // Update Zeus welcome DM to use the chosen AI name
     if (chosenName !== 'Zeus') {
@@ -405,14 +404,18 @@ export default function Onboarding() {
 
   const handleFinish = async () => {
     setIsSubmitting(true);
+    if (!user) {
+      navigate('/login', { replace: true });
+      return;
+    }
     if (user) {
       try {
         // Server-side validation: checks step >= 2, name exists, 3+ interests
-        const { error } = await supabase.rpc('complete_onboarding', {
+        const { data, error } = await supabase.rpc('complete_onboarding', {
           _user_id: user.id,
         } as any);
-        if (error) {
-          console.error('[Onboarding] Server rejected completion:', error.message);
+        if (error || data !== true) {
+          console.error('[Onboarding] Server rejected completion:', error?.message);
           toast({ title: 'Erreur', description: 'Impossible de finaliser l\'onboarding. Vérifiez vos choix.', variant: 'destructive' });
           setIsSubmitting(false);
           return;
@@ -427,6 +430,21 @@ export default function Onboarding() {
     toast({ title: `Bienvenue sur ForSure ! 🎉`, description: `${aiName.trim()} est prêt à t'accompagner !` });
     navigate('/feed', { replace: true });
   };
+
+  if (authLoading || isHydrating || resumeError) {
+    return (
+      <div className="min-h-screen bg-background flex flex-col items-center justify-center gap-4 px-4" role="status">
+        {resumeError ? <>
+          <p>Impossible de reprendre ton inscription. Tes choix ne sont pas perdus.</p>
+          <Button onClick={() => setResumeAttempt(attempt => attempt + 1)}>Réessayer</Button>
+        </> : <>
+          <Loader2 className="w-8 h-8 animate-spin" />
+          <p>Reprise de ton inscription…</p>
+        </>}
+      </div>
+    );
+  }
+  if (!signupData && !user && !hasSignupData()) return <Navigate to="/signup" replace />;
 
   return (
     <div className="min-h-screen bg-background flex flex-col items-center justify-center px-4 py-8">
@@ -458,7 +476,7 @@ export default function Onboarding() {
                 </div>
                 <h1 className="text-2xl font-bold text-foreground">Qu'est-ce qui t'intéresse ?</h1>
                 <p className="text-muted-foreground text-sm mt-1">
-                  Choisis au moins {MIN_INTERESTS} sujets pour personnaliser ton fil, ou passe cette étape
+                  Choisis au moins {MIN_INTERESTS} sujets pour personnaliser ton fil
                 </p>
               </div>
 
@@ -470,6 +488,8 @@ export default function Onboarding() {
                       key={item.value}
                       whileTap={{ scale: 0.95 }}
                       onClick={() => toggle(item.value)}
+                      aria-pressed={isSelected}
+                      disabled={isSubmitting}
                       className={`
                         relative flex flex-col items-center gap-1.5 p-4 rounded-xl border-2 transition-all duration-200
                         ${isSelected
@@ -498,15 +518,8 @@ export default function Onboarding() {
 
               <div className="flex items-center justify-between">
                 <Button
-                  variant="ghost"
-                  onClick={() => setStep('ai-name')}
-                  className="text-muted-foreground"
-                >
-                  Passer
-                </Button>
-                <Button
                   onClick={handleInterestsDone}
-                  disabled={selected.length < MIN_INTERESTS}
+                  disabled={selected.length < MIN_INTERESTS || isSubmitting}
                   className="pulse-button-gradient px-6 gap-2"
                 >
                   Suivant <ArrowRight className="w-4 h-4" />
@@ -548,6 +561,7 @@ export default function Onboarding() {
                 <Input
                   value={aiName}
                   onChange={e => setAiName(e.target.value)}
+                  disabled={isSubmitting}
                   placeholder="Donne un nom à ton IA..."
                   maxLength={20}
                   className="text-center text-lg font-semibold h-12 rounded-xl"
@@ -560,6 +574,7 @@ export default function Onboarding() {
                   <button
                     key={name}
                     onClick={() => setAiName(name)}
+                    disabled={isSubmitting}
                     className={`px-3 py-1.5 rounded-full text-sm font-medium border transition-all ${
                       aiName === name
                         ? 'border-primary bg-primary/10 text-primary'
@@ -595,6 +610,7 @@ export default function Onboarding() {
                 <Button
                   variant="ghost"
                   onClick={() => setStep('interests')}
+                  disabled={isSubmitting}
                   className="text-muted-foreground"
                 >
                   Retour
@@ -602,14 +618,15 @@ export default function Onboarding() {
                 <div className="flex items-center gap-2">
                   <Button
                     variant="ghost"
-                    onClick={() => { setAiName('Zeus'); handleAiNameDone(); }}
+                    onClick={() => { setAiName('Zeus'); void handleAiNameDone('Zeus'); }}
+                    disabled={isSubmitting}
                     className="text-muted-foreground"
                   >
                     Passer
                   </Button>
                   <Button
-                    onClick={handleAiNameDone}
-                    disabled={!aiName.trim()}
+                    onClick={() => void handleAiNameDone()}
+                    disabled={!aiName.trim() || isSubmitting}
                     className="pulse-button-gradient px-6 gap-2"
                   >
                     Suivant <ArrowRight className="w-4 h-4" />
@@ -847,7 +864,7 @@ export default function Onboarding() {
                   variant="ghost"
                   onClick={() => setStep('ai-name')}
                   className="text-muted-foreground"
-                  disabled={accountCreated}
+                  disabled={accountCreated || isSubmitting}
                 >
                   Retour
                 </Button>
