@@ -111,3 +111,27 @@ it('ignores an older reply after the user starts a different conversation',async
   expect(screen.queryByText(/Publier sur ton feed.*Un ancien brouillon/)).not.toBeInTheDocument();
   expect(screen.queryByRole('button',{name:'Confirmer'})).not.toBeInTheDocument();
 });
+
+it('answers two ordinary voice turns in the same conversation and waits until speech ends before listening again',async()=>{
+  const utterances:{text:string;onend?:()=>void}[]=[];
+  vi.stubGlobal('speechSynthesis',{cancel:vi.fn(),getVoices:()=>[],speak:(utterance:{text:string;onend?:()=>void})=>{if(utterance.text)utterances.push(utterance);}});
+  f.fetch.mockImplementation(async()=>{
+    const content=f.fetch.mock.calls.length===1?'Bonjour, comment vas-tu ?':'Oui, je suis toujours là.';
+    const response=new Response('data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\ndata: [DONE]\n\n',{headers:{'Content-Type':'text/event-stream','X-Conversation-Id':dm}});
+    return response;
+  });
+  open();const first=Recognition.current;
+  await say('Bonjour Zeus');
+  expect(utterances.map(u=>u.text)).toContain('Bonjour, comment vas-tu ?');
+  expect(Recognition.current).toBe(first);
+  await act(async()=>{utterances[0].onend?.();await realImmediate();});
+  const second=Recognition.current;expect(second).not.toBe(first);
+  await say('Tu es toujours là ?');
+  expect(f.fetch).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(f.fetch.mock.calls[1][1].body).conversation_id).toBe(dm);
+  expect(utterances.map(u=>u.text)).toContain('Oui, je suis toujours là.');
+  expect(Recognition.current).toBe(second);
+  await act(async()=>{utterances[1].onend?.();await realImmediate();});
+  expect(Recognition.current).not.toBe(second);
+  expect(screen.getByText('Je vous écoute')).toBeInTheDocument();
+});

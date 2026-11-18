@@ -118,4 +118,73 @@ describe('ForSureVoiceHud', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['error', 'end'])('keeps the conversation enabled after browser silence (%s), without sending an empty command', async event => {
+    vi.useFakeTimers();
+    (window as Window & { webkitSpeechRecognition?: typeof FakeRecognition }).webkitSpeechRecognition = FakeRecognition;
+    renderHud({ voiceAllowed: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Parler à Zeus' }));
+    const first = FakeRecognition.current;
+    act(() => { if (event === 'end') first?.onend?.(); else first?.onerror?.({ error: 'no-speech' }); });
+    expect(callbacks.onSubmitCommand).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(FakeRecognition.current).not.toBe(first);
+    expect(FakeRecognition.current?.start).toHaveBeenCalledOnce();
+    expect(screen.getByText('Je vous écoute')).toBeInTheDocument();
+  });
+
+  it('does not let refreshed callbacks tear down an active conversation', () => {
+    (window as Window & { webkitSpeechRecognition?: typeof FakeRecognition }).webkitSpeechRecognition = FakeRecognition;
+    const { rerender } = renderHud({ voiceAllowed: true, onClose: () => {} });
+    fireEvent.click(screen.getByRole('button', { name: 'Parler à Zeus' }));
+    const first = FakeRecognition.current;
+    const onClose = vi.fn();
+    rerender(<ForSureVoiceHud assistantName="Zeus" {...callbacks} voiceAllowed onClose={onClose} onPauseListening={() => {}} />);
+    expect(first?.abort).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it('cancels a silence restart when the user pauses', async () => {
+    vi.useFakeTimers();
+    (window as Window & { webkitSpeechRecognition?: typeof FakeRecognition }).webkitSpeechRecognition = FakeRecognition;
+    renderHud({ voiceAllowed: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Parler à Zeus' }));
+    const first = FakeRecognition.current;
+    act(() => first?.onerror?.({ error: 'no-speech' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mettre la conversation vocale en pause' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(FakeRecognition.current).toBe(first);
+    expect(callbacks.onSubmitCommand).not.toHaveBeenCalled();
+  });
+
+  it('never reopens the microphone after a background transition or unmount during a silence', async () => {
+    vi.useFakeTimers();
+    (window as Window & { webkitSpeechRecognition?: typeof FakeRecognition }).webkitSpeechRecognition = FakeRecognition;
+    const { unmount } = renderHud({ voiceAllowed: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Parler à Zeus' }));
+    const first = FakeRecognition.current;
+    act(() => first?.onend?.());
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    try {
+      act(() => document.dispatchEvent(new Event('visibilitychange')));
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(FakeRecognition.current).toBe(first);
+      unmount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(FakeRecognition.current).toBe(first);
+    } finally { visibility.mockRestore(); }
+  });
+
+  it('never retries a microphone permission refusal automatically', async () => {
+    vi.useFakeTimers();
+    (window as Window & { webkitSpeechRecognition?: typeof FakeRecognition }).webkitSpeechRecognition = FakeRecognition;
+    renderHud({ voiceAllowed: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Parler à Zeus' }));
+    const first = FakeRecognition.current;
+    act(() => first?.onerror?.({ error: 'not-allowed' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(FakeRecognition.current).toBe(first);
+    expect(screen.getByText(/L’accès au microphone a été refusé/)).toBeInTheDocument();
+  });
 });

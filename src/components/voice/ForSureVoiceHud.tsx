@@ -1,10 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { Keyboard, Loader2, Mic2, ShieldCheck, Volume2, X, Zap, MessageSquare, Lock } from 'lucide-react';
 import { createSpeechTurn, type BrowserRecognition } from '@/lib/voice/speechTurn';
 import { setZeusMicrophoneActive } from '@/lib/zeusVoice';
 
-export type VoiceHudStatus = 'ready' | 'listening' | 'processing' | 'error';
+export type VoiceHudStatus = 'ready' | 'listening' | 'waiting' | 'processing' | 'error';
 
 interface ForSureVoiceHudProps {
   assistantName: string;
@@ -87,6 +87,8 @@ export function ForSureVoiceHud({
   const recognitionRef = useRef<ReturnType<typeof createSpeechTurn> | null>(null);
   const submittingRef = useRef(false);
   const conversationActiveRef = useRef(false);
+  const restartTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lifecycleCallbacksRef = useRef({ onClose, onPauseListening });
   const listenAgainRef = useRef<() => void>(() => {});
   const dialogRef = useRef<HTMLElement | null>(null);
   const [status, setStatus] = useState<VoiceHudStatus>('ready');
@@ -95,19 +97,25 @@ export function ForSureVoiceHud({
   const speechSupported = getSpeechRecognitionConstructor() !== null;
   const activeError = errorMessage || localError;
 
-  const stopRecognition = () => {
+  const stopRecognition = useCallback(() => {
+    clearTimeout(restartTimerRef.current);
+    restartTimerRef.current = undefined;
     const recognition = recognitionRef.current;
     recognitionRef.current = null;
     if (!recognition) return;
     recognition.abort();
-  };
+  }, []);
+
+  useEffect(() => {
+    lifecycleCallbacksRef.current = { onClose, onPauseListening };
+  }, [onClose, onPauseListening]);
 
   useEffect(() => {
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') lifecycleCallbacksRef.current.onClose();
       if (event.key === 'Tab') {
         const controls = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), textarea:not(:disabled)') ?? []);
         const first = controls[0];
@@ -119,21 +127,23 @@ export function ForSureVoiceHud({
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       conversationActiveRef.current = false;
-      onPauseListening?.();
+      lifecycleCallbacksRef.current.onPauseListening?.();
       window.removeEventListener('keydown', handleKeyDown);
       stopRecognition();
       document.body.style.overflow = previousOverflow;
       previousFocus?.focus();
     };
-  }, [onClose, onPauseListening]);
+  // La durée de vie du micro dépend du panneau, pas de l'identité des callbacks
+  // rafraîchis par React pendant la réception d'une réponse.
+  }, [stopRecognition]);
 
   useEffect(() => {
     if (!voiceAllowed) {
       conversationActiveRef.current = false;
       stopRecognition();
-      setStatus(current => current === 'listening' ? 'ready' : current);
+      setStatus(current => current === 'listening' || current === 'waiting' ? 'ready' : current);
     }
-  }, [voiceAllowed]);
+  }, [voiceAllowed, stopRecognition]);
 
   useEffect(()=>{
     const pause=()=>{
@@ -142,7 +152,7 @@ export function ForSureVoiceHud({
     };
     document.addEventListener('visibilitychange',pause);
     return()=>document.removeEventListener('visibilitychange',pause);
-  },[onPauseListening]);
+  },[onPauseListening, stopRecognition]);
 
   useEffect(() => {
     if (processing) setStatus('processing');
@@ -199,6 +209,17 @@ export function ForSureVoiceHud({
       onError: code => {
         if (recognitionRef.current !== turn) return;
         recognitionRef.current = null;
+        if (code === 'no-speech' && conversationActiveRef.current && document.visibilityState === 'visible') {
+          // Un silence clôt une capture navigateur, pas le consentement à la
+          // conversation. Temporiser évite une boucle de redémarrages immédiats.
+          setLocalError(null);
+          setStatus('waiting');
+          restartTimerRef.current = setTimeout(() => {
+            restartTimerRef.current = undefined;
+            if (conversationActiveRef.current) setStatus('ready');
+          }, 1_000);
+          return;
+        }
         conversationActiveRef.current = false;
         setStatus('error');
         setLocalError(readableRecognitionError(code));
@@ -229,6 +250,11 @@ export function ForSureVoiceHud({
       eyebrow: 'Microphone actif',
       title: 'Je vous écoute',
       detail: `Dites votre demande naturellement. ${assistantName} vous répondra à voix haute.`,
+    },
+    waiting: {
+      eyebrow: 'Conversation vocale active',
+      title: 'Je reste disponible',
+      detail: 'Vous pouvez reprendre la conversation. Le micro se réactive après ce silence.',
     },
     processing: {
       eyebrow: 'Demande transmise',
@@ -318,7 +344,7 @@ export function ForSureVoiceHud({
 
         <div className="mt-4 flex w-full max-w-sm flex-col gap-2">
           {onReadActivity && <button type="button" disabled={processing} onClick={()=>{pauseConversation();void onReadActivity();}} className="min-h-10 rounded-full border border-blue-300/25 px-4 text-xs">Lire mon bilan : messages et notifications</button>}
-          {(status==='listening'||processing||speaking) && <button type="button" onClick={pauseConversation} className="min-h-10 rounded-full border border-blue-300/25 px-4 text-xs">Mettre la conversation vocale en pause</button>}
+          {(status==='listening'||status==='waiting'||processing||speaking) && <button type="button" onClick={pauseConversation} className="min-h-10 rounded-full border border-blue-300/25 px-4 text-xs">Mettre la conversation vocale en pause</button>}
           <button
             className="inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-blue-300/35 bg-blue-400/15 px-5 text-xs font-semibold text-blue-50 transition hover:border-blue-200/70 hover:bg-blue-300/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-300 disabled:cursor-wait disabled:opacity-55"
             disabled={processing}
