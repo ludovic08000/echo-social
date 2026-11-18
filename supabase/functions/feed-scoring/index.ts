@@ -164,7 +164,7 @@ function getServiceClient() {
 }
 
 Deno.serve(async (req) => {
-  const corsHeaders = getCorsHeaders(req);
+  const corsHeaders = { ...getCorsHeaders(req), "Cache-Control": "no-store" };
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
@@ -184,7 +184,7 @@ Deno.serve(async (req) => {
 
     const supabase = getServiceClient();
 
-    // Auth — lightweight getClaims instead of getUser (no DB round-trip)
+    // Validate the current user at the Auth server before reading scoped posts.
     const userClient = createClient(
       Deno.env.get("SUPABASE_URL")!,
       Deno.env.get("SUPABASE_ANON_KEY")!,
@@ -279,8 +279,10 @@ Deno.serve(async (req) => {
     const paginated = scoredPosts.slice(offset, offset + limit);
     const postIdsResult = paginated.map((p: any) => p.postId);
     const scoresMap: Record<string, any> = {};
-    paginated.forEach((p: any) => {
-      scoresMap[p.postId] = { score: p.score, factors: p.factors };
+    paginated.forEach((p: any, index: number) => {
+      // Le rang suffit au client. Le score additif et ses facteurs révéleraient
+      // la confiance privée de l'auteur, même en retirant le seul facteur trust.
+      scoresMap[p.postId] = { score: scoredPosts.length - (offset + index), factors: {} };
     });
 
     return new Response(

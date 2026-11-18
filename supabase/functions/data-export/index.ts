@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.117.0";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { getCorsHeaders } from "../_shared/cors.ts";
+import { paymentReturnOrigin } from "../_shared/payment-authority.ts";
 
 Deno.serve(async (req) => {
   const corsHeaders = getCorsHeaders(req);
@@ -50,8 +51,8 @@ Deno.serve(async (req) => {
           quantity: 1,
         }],
         mode: "payment",
-        success_url: `${req.headers.get("origin")}/settings?export=success`,
-        cancel_url: `${req.headers.get("origin")}/settings?export=cancel`,
+        success_url: `${paymentReturnOrigin(req)}/settings?export=success`,
+        cancel_url: `${paymentReturnOrigin(req)}/settings?export=cancel`,
         metadata: { user_id: user.id, export_type: "full" },
       });
 

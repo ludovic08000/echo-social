@@ -2,7 +2,7 @@ import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import { checkRateLimit as checkRateLimitDB } from "../_shared/rate-limit.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { getCorsHeaders } from "../_shared/cors.ts";
-import { userChatHistory } from "../_shared/ai-input.ts";
+import { sellerCoachMessages } from "../_shared/ai-input.ts";
 
 // Rate limiting per user
 
@@ -131,17 +131,10 @@ ${price ? `Prix : ${price}€` : ""}`,
         });
       }
 
-      const productsDetailed = (context?.products || [])
-        .map((p: any, i: number) => `  ${i + 1}. "${p.title}" - ${p.price}€ | ${p.category}`)
-        .join("\n");
-
-      systemPrompt = `Tu es un coach IA expert marketplace pour le vendeur "${context?.sellerName || "Vendeur"}".
-Données vendeur : ${context?.totalSales || 0} ventes, ${context?.productCount || 0} produits.
-Catalogue : ${productsDetailed || "(vide)"}
-${marketData}
-Donne des conseils concrets en français.`;
-
-      userMessages = userChatHistory(messages || []);
+      // Le premier message de cette liste est l'instruction serveur fixe.
+      const coachMessages = sellerCoachMessages(messages || [], context, marketData);
+      systemPrompt = coachMessages[0].content;
+      userMessages = coachMessages.slice(1);
     } else {
       return new Response(JSON.stringify({ error: "Action invalide" }), {
         status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },

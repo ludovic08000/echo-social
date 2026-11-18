@@ -3,7 +3,7 @@ import { checkRateLimit as checkRateLimitDB } from "../_shared/rate-limit.ts";
 import { getCorsHeaders } from "../_shared/cors.ts";
 import { logAIEvent, zeusModuleId } from "../_shared/aiEngineLog.ts";
 import { decideMessageRequest } from "../_shared/message-request.ts";
-import { userChatHistory } from "../_shared/ai-input.ts";
+import { userChatHistory, sellerCoachMessages } from "../_shared/ai-input.ts";
 import { ownsAgentConversation, reserveAgentUsage } from "../_shared/ai-agent-authority.ts";
 import { aiDataSharingEnabled, aiShareablePosts } from "../_shared/ai-privacy.ts";
 import { ownedModerationContent, recordOwnedModeration } from "../_shared/owned-moderation.ts";
@@ -236,10 +236,11 @@ async function handleAds(apiKey: string, body: any, cors: Record<string, string>
   }
 
   if (action === "chat") {
-    const targetLang = body.targetLang || "fr";
+    const requestedLang = body.targetLang || "fr";
     const langNames: Record<string, string> = { fr: "français", en: "anglais", es: "espagnol", de: "allemand", pt: "portugais", it: "italien", ar: "arabe", nl: "néerlandais", ja: "japonais", zh: "chinois" };
+    const targetLang = Object.hasOwn(langNames, requestedLang) ? requestedLang : "fr";
     const langInstruction = targetLang !== "fr"
-      ? `\nIMPORTANT: L'utilisateur veut créer sa pub en ${langNames[targetLang] || targetLang}. Génère le titre, le body et le CTA dans cette langue. Tes réponses conversationnelles restent en français.`
+      ? `\nIMPORTANT: L'utilisateur veut créer sa pub en ${langNames[targetLang]}. Génère le titre, le body et le CTA dans cette langue. Tes réponses conversationnelles restent en français.`
       : "";
     const resp = await callAI(apiKey, {
       model: "google/gemini-3-flash-preview",
@@ -303,14 +304,9 @@ async function handleSeller(apiKey: string, body: any, userId: string, supabase:
     const { data: sp } = await supabase.from("seller_profiles").select("id").eq("user_id", userId).maybeSingle();
     if (!sp) return new Response(JSON.stringify({ error: "Profil vendeur introuvable" }), { status: 403, headers: { ...cors, "Content-Type": "application/json" } });
     const marketData = await fetchMarketData(supabase);
-    const ctx = body.context || {};
-    const products = (ctx.products || []).map((p: any, i: number) => `  ${i+1}. "${p.title}" - ${p.price}€`).join("\n");
     const resp = await callAI(apiKey, {
       model: "google/gemini-3-flash-preview",
-      messages: [
-        { role: "system", content: `Coach IA marketplace pour "${ctx.sellerName || "Vendeur"}". ${ctx.totalSales || 0} ventes, ${ctx.productCount || 0} produits.\nCatalogue:\n${products}\n${marketData}\nConseils concrets en français.` },
-        ...userChatHistory(body.messages),
-      ],
+      messages: sellerCoachMessages(body.messages, body.context, marketData),
       stream: true,
     });
     const errResp = aiError(resp.status, cors);

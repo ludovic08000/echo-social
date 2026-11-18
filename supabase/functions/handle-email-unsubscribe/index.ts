@@ -1,6 +1,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2'
 
 import { getCorsHeaders } from "../_shared/cors.ts";
+import { safeServerErrorMeta } from '../_shared/aegis-privacy.ts'
 
 // corsHeaders will be set per-request in the handler
 let _corsHeaders: Record<string, string> = {};
@@ -101,7 +102,7 @@ Deno.serve(async (req) => {
     .maybeSingle()
 
   if (updateError) {
-    console.error('Failed to mark token as used', { error: updateError, token })
+    console.error('Failed to mark token as used', safeServerErrorMeta(updateError))
     return jsonResponse({ error: 'Failed to process unsubscribe' }, 500)
   }
 
@@ -119,13 +120,12 @@ Deno.serve(async (req) => {
 
   if (suppressError) {
     console.error('Failed to suppress email', {
-      error: suppressError,
-      email: tokenRecord.email,
+      ...safeServerErrorMeta(suppressError),
     })
     return jsonResponse({ error: 'Failed to process unsubscribe' }, 500)
   }
 
-  console.log('Email unsubscribed', { email: tokenRecord.email })
+  console.log('Email unsubscribed')
 
   return jsonResponse({ success: true })
 })

@@ -3,6 +3,7 @@ import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 import { getCorsHeaders } from "../_shared/cors.ts";
+import { paymentReturnOrigin } from "../_shared/payment-authority.ts";
 
 // Commission ForSure de 25 % sur les abonnements des fans : le créateur garde 75 %.
 const COMMISSION_RATE = 0.25;
@@ -98,7 +99,7 @@ serve(async (req) => {
     }
 
     const commissionCents = Math.round(amountCents * COMMISSION_RATE);
-    const origin = req.headers.get("origin") || "https://forsure.fans";
+    const origin = paymentReturnOrigin(req);
 
     const session = await stripe.checkout.sessions.create({
       customer: customerId,
