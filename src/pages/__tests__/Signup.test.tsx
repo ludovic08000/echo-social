@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
@@ -96,6 +96,14 @@ it('keeps domain rejection enforced before saving or navigating', async () => {
   const { form } = fillForm();
   fireEvent.submit(form);
   await waitFor(() => expect(mock.toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Adresse e-mail invalide' })));
+  expect(mock.store).not.toHaveBeenCalled();
+  expect(screen.queryByText('Choix des thèmes')).not.toBeInTheDocument();
+});
+
+it('regression: enforces the requested adult-only independent signup rule', async () => {
+  const { form } = fillForm();
+  fireEvent.change(screen.getAllByRole('combobox')[2], { target: { value: '2010' } });
+  await act(async () => { fireEvent.submit(form); });
   expect(mock.store).not.toHaveBeenCalled();
   expect(screen.queryByText('Choix des thèmes')).not.toBeInTheDocument();
 });

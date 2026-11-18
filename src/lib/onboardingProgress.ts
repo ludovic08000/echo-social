@@ -49,27 +49,27 @@ export async function readSavedOnboardingPreferences(userId: string): Promise<On
 export async function persistOnboardingPreferences(userId: string, preferences: OnboardingPreferences): Promise<void> {
   const parsed = parseOnboardingPreferences(preferences);
   if (!parsed) throw new Error('Choisis au moins trois thèmes et un nom pour ton IA.');
-  const { error: interestsError } = await supabase.from('user_interests').upsert(
-    parsed.interests.map(interest => ({
-      user_id: userId, interest_type: 'category', interest_value: interest,
-      explicit: true, weight: 1,
-    })),
-    { onConflict: 'user_id,interest_type,interest_value' },
-  );
-  if (interestsError) throw interestsError;
-  const { error: feedError } = await supabase.from('user_feed_preferences').upsert(
-    { user_id: userId, priority_topics: parsed.interests }, { onConflict: 'user_id' },
-  );
-  if (feedError) throw feedError;
-  const { error: nameError } = await supabase.from('zeus_user_settings').upsert(
-    { user_id: userId, custom_name: parsed.aiName }, { onConflict: 'user_id' },
-  );
-  if (nameError) throw nameError;
+  const { data, error } = await supabase.rpc('save_onboarding_preferences' as any, {
+    p_user_id: userId, p_interests: parsed.interests, p_ai_name: parsed.aiName,
+  });
+  if (error) throw error;
+  if (data !== true) throw new Error('La sauvegarde des choix n’a pas été confirmée.');
+}
+
+export async function finalizeSignupContact(userId: string, phoneNumber?: string, skip = false): Promise<'none' | 'saved' | 'conflict'> {
+  const { data, error } = await supabase.rpc('finalize_signup_contact' as any, {
+    p_user_id: userId, p_phone_number: phoneNumber ?? null, p_skip: skip,
+  });
+  if (error) throw error;
+  const status = (data as { status?: string } | null)?.status;
+  if (status !== 'none' && status !== 'saved' && status !== 'conflict') throw new Error('La sauvegarde du contact n’a pas été confirmée.');
+  return status;
 }
 
 export interface ResumedOnboarding {
   state: OnboardingState;
   preferences: OnboardingPreferences | null;
+  contactConflict?: boolean;
 }
 
 const pendingResumes = new Map<string, Promise<ResumedOnboarding>>();
@@ -81,6 +81,8 @@ export function resumeOnboarding(userId: string, signupPreferences: OnboardingPr
   const resume = (async () => {
     let state = await readOnboardingState(userId);
     if (state.onboarding_completed) return { state, preferences: null };
+    const contactStatus = await finalizeSignupContact(userId);
+    if (contactStatus === 'conflict') return { state, preferences: null, contactConflict: true };
     let preferences = await readSavedOnboardingPreferences(userId);
     if (state.onboarding_step < 2 && signupPreferences) {
       // À l'étape 1, les choix déjà sauvés priment sur le brouillon d'inscription.

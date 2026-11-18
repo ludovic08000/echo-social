@@ -16,14 +16,14 @@ describe('signup preferences survive email confirmation', () => {
     expect(signupProfileMetadata('Test Example', '1990-01-01', choices)).toEqual({
       name: 'Test Example', date_of_birth: '1990-01-01', onboarding_preferences: choices,
     });
-    expect(signupProfileMetadata('Existing caller')).toEqual({ name: 'Existing caller', date_of_birth: undefined });
+    expect(() => signupProfileMetadata('Existing caller')).toThrow(/18 ans/);
     expect(parseOnboardingPreferences({ ...choices, interests: ['science', 'science', 'admin', 'education'] })).toBeNull();
     expect(parseOnboardingPreferences({ ...choices, aiName: 'a'.repeat(21) })).toBeNull();
     expect(() => signupProfileMetadata('Test', undefined, { ...choices, interests: [] })).toThrow();
   });
 
   it('saves the original choices after confirmation in a clean browser and resumes at friends', async () => {
-    const metadata = signupProfileMetadata('Test Example', undefined, choices);
+    const metadata = signupProfileMetadata('Test Example', '1990-01-01', choices);
     sessionStorage.clear();
     const result = await resumeOnboarding('new-user', parseOnboardingPreferences(metadata.onboarding_preferences));
     expect(result.state.onboarding_step).toBe(2);

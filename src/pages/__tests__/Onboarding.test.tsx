@@ -75,8 +75,11 @@ beforeEach(() => {
   mock.pending = false;
   mock.loading = false;
   mock.getUser.mockImplementation(async () => ({ data: { user: mock.user }, error: null }));
-  mock.signUp.mockImplementation(async (_email, _password, name, dob, preferences) => {
-    mock.createdUser = { id: 'new-account', email: profile.email, email_confirmed_at: '2026-11-14', user_metadata: signupProfileMetadata(name, dob, preferences) };
+  mock.signUp.mockImplementation(async (_email, _password, name, dob, preferences, phone) => {
+    const metadata = signupProfileMetadata(name, dob, preferences, phone);
+    mock.client.account('new-account').pendingPhone = metadata.signup_contact?.phone_number ?? null;
+    delete metadata.signup_contact;
+    mock.createdUser = { id: 'new-account', email: profile.email, email_confirmed_at: '2026-11-14', user_metadata: metadata };
     return { error: null };
   });
   sessionStorage.clear();
@@ -95,7 +98,7 @@ describe('one interests screen for a signup', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Créer mon compte' }));
       await vi.advanceTimersByTimeAsync(5500);
     });
-    expect(mock.signUp).toHaveBeenCalledExactlyOnceWith(profile.email, 'Test-password-482!', profile.name, profile.dateOfBirth, choices);
+    expect(mock.signUp).toHaveBeenCalledExactlyOnceWith(profile.email, 'Test-password-482!', profile.name, profile.dateOfBirth, choices, '');
     expect(screen.getByText('Connexion de test')).toBeInTheDocument();
     expect(screen.getByText('Connexion de test')).toHaveAttribute('data-next', '/onboarding');
     expect(mock.client.writes).not.toHaveBeenCalled();
@@ -178,7 +181,7 @@ describe('one interests screen for a signup', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(12500); });
     expect(screen.getByText('Connexion de test')).toHaveAttribute('data-next', '/onboarding');
     sessionStorage.clear();
-    mock.user = { id: 'cross-browser', email_confirmed_at: '2026-11-14', user_metadata: signupProfileMetadata('Test Example', undefined, choices) };
+    mock.user = { id: 'cross-browser', email_confirmed_at: '2026-11-14', user_metadata: signupProfileMetadata('Test Example', '1990-01-01', choices) };
     vi.useRealTimers();
     view.rerender(tree('/auth/confirm'));
     await screen.findByRole('heading', { name: 'Retrouve tes amis' });
@@ -220,4 +223,98 @@ describe('one interests screen for a signup', () => {
     view.rerender(<MemoryRouter><Onboarding /></MemoryRouter>);
     expect(screen.getByRole('heading', { name: 'Nomme ton IA personnelle' })).toBeInTheDocument();
   });
+});
+
+it('regression: clears themes when another account takes over the same onboarding page', async () => {
+  mock.user = { id: 'audit-alice', user_metadata: {} };
+  const view = render(<MemoryRouter><Onboarding /></MemoryRouter>);
+  await chooseThemes();
+  mock.user = { id: 'audit-bob', user_metadata: {} };
+  view.rerender(<MemoryRouter><Onboarding /></MemoryRouter>);
+  await screen.findByRole('heading', { name: "Qu'est-ce qui t'intéresse ?" });
+  expect(screen.getByRole('button', { name: /Science/ })).toHaveAttribute('aria-pressed', 'false');
+});
+
+it('regression: keeps a deselected theme removed after going back and reloading', async () => {
+  mock.user = { id: 'audit-edit', user_metadata: {} };
+  const first = open();
+  await chooseThemes();
+  fireEvent.click(screen.getByRole('button', { name: 'Retour' }));
+  fireEvent.click(screen.getByRole('button', { name: /Science/ }));
+  fireEvent.click(screen.getByRole('button', { name: /Sport/ }));
+  fireEvent.click(screen.getByRole('button', { name: /Suivant/ }));
+  await screen.findByRole('heading', { name: 'Nomme ton IA personnelle' });
+  first.unmount();
+  open();
+  await screen.findByRole('heading', { name: 'Nomme ton IA personnelle' });
+  fireEvent.click(screen.getByRole('button', { name: 'Retour' }));
+  expect(screen.getByRole('button', { name: /Science/ })).toHaveAttribute('aria-pressed', 'false');
+});
+
+
+it('restores a private signup phone after email confirmation without local storage', async () => {
+  mock.pending = true;
+  const originalPhone = profile.phoneNumber;
+  profile.phoneNumber = '+33600000000';
+  const first = open();
+  try {
+    await chooseThemes();
+    fireEvent.click(screen.getByRole('button', { name: /Suivant/ }));
+    fireEvent.change(screen.getByPlaceholderText('Votre mot de passe'), { target: { value: 'Test-password-482!' } });
+    vi.useFakeTimers();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Créer mon compte' }));
+      await vi.advanceTimersByTimeAsync(5500);
+    });
+    first.unmount();
+    mock.user = mock.createdUser;
+    expect(mock.user.user_metadata).not.toHaveProperty('signup_contact');
+    sessionStorage.clear();
+    vi.useRealTimers();
+    open();
+    await screen.findByRole('heading', { name: 'Retrouve tes amis' });
+    expect(mock.client.account('new-account').phone).toBe('+33600000000');
+    expect(mock.client.account('new-account').pendingPhone).toBeNull();
+  } finally { profile.phoneNumber = originalPhone; }
+});
+
+it('lets the owner correct or explicitly skip an unavailable optional phone', async () => {
+  mock.user = { id: 'phone-conflict', user_metadata: { onboarding_preferences: choices } };
+  mock.client.account('another-owner').phone = '+33600000000';
+  mock.client.account('phone-conflict').pendingPhone = '+33600000000';
+  open();
+  await screen.findByRole('heading', { name: 'Vérifie ton numéro de téléphone' });
+  fireEvent.click(screen.getByRole('button', { name: 'Continuer sans numéro' }));
+  await screen.findByRole('heading', { name: 'Retrouve tes amis' });
+  expect(mock.client.account('phone-conflict').pendingPhone).toBeNull();
+  expect(mock.client.account('another-owner').phone).toBe('+33600000000');
+});
+
+it('saves a corrected phone before resuming without overwriting another account', async () => {
+  mock.user = { id: 'phone-edit', user_metadata: { onboarding_preferences: choices } };
+  mock.client.account('phone-owner').phone = '+33600000000';
+  mock.client.account('phone-edit').pendingPhone = '+33600000000';
+  open();
+  await screen.findByRole('heading', { name: 'Vérifie ton numéro de téléphone' });
+  fireEvent.change(screen.getByLabelText('Nouveau numéro de téléphone'), { target: { value: '+33600000012' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Enregistrer le numéro' }));
+  await screen.findByRole('heading', { name: 'Retrouve tes amis' });
+  expect(mock.client.account('phone-edit').phone).toBe('+33600000012');
+  expect(mock.client.account('phone-owner').phone).toBe('+33600000000');
+});
+
+it('ignores an old save response after switching accounts during the request', async () => {
+  mock.user = { id: 'slow-alice', user_metadata: {} };
+  const view = render(<MemoryRouter><Onboarding /></MemoryRouter>);
+  await chooseThemes();
+  let resolve!: (value: any) => void;
+  mock.client.rpc.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  fireEvent.click(screen.getByRole('button', { name: /Suivant/ }));
+  mock.user = { id: 'new-bob', user_metadata: {} };
+  view.rerender(<MemoryRouter><Onboarding /></MemoryRouter>);
+  await screen.findByRole('heading', { name: "Qu'est-ce qui t'intéresse ?" });
+  await act(async () => { resolve({ data: true, error: null }); });
+  expect(screen.getByRole('heading', { name: "Qu'est-ce qui t'intéresse ?" })).toBeInTheDocument();
+  expect(mock.client.account('new-bob').topics).toEqual([]);
+  expect(mock.client.rpc.mock.calls.filter(([name,args]: any[]) => name === 'advance_onboarding_step' && args._user_id === 'slow-alice' && args._expected_step === 1)).toHaveLength(0);
 });

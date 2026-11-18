@@ -16,7 +16,8 @@ begin
   -- intentionally blocked by aegis_guard_account_identity_mutation_v2.
   perform set_config('request.jwt.claim.role', 'service_role', true);
 
-  insert into auth.users(id,email) values(owner_id,'binding-transition@example.invalid');
+  insert into auth.users(id,email,raw_user_meta_data)
+  values(owner_id,'binding-transition@example.invalid','{"date_of_birth":"1990-01-01"}'::jsonb);
   insert into public.user_public_keys(user_id,identity_key,signing_key,fingerprint,
     identity_binding_signature,identity_binding_version,kem_type)
   values(owner_id,'34dOzPr6jbIhcYp4pmsJzhrsgm/3gphfCWmGvKJTFHE=',

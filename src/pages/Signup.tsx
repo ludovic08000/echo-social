@@ -10,6 +10,7 @@ import { Label } from '@/components/ui/label';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { toast } from '@/hooks/use-toast';
+import { isEligibleSignupBirthDate } from '@/lib/signupEligibility';
 
 const MONTHS = [
   'Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
@@ -104,10 +105,9 @@ export default function Signup() {
       return;
     }
 
-    const today = new Date();
-    const minDate = new Date(today.getFullYear() - 13, today.getMonth(), today.getDate());
-    if (dateOfBirth > minDate) {
-      toast({ title: 'Âge minimum requis', description: 'Vous devez avoir au moins 13 ans pour vous inscrire.', variant: 'destructive' });
+    const declaredDate = `${birthYear}-${birthMonth.padStart(2, '0')}-${birthDay.padStart(2, '0')}`;
+    if (!isEligibleSignupBirthDate(declaredDate)) {
+      toast({ title: 'Âge minimum requis', description: 'Vous devez avoir au moins 18 ans pour créer un compte personnel.', variant: 'destructive' });
       return;
     }
 

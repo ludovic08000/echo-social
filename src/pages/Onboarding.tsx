@@ -16,7 +16,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { loadSignupDataRaw, loadSignupData, clearSignupData, hasSignupData, type StoredSignupData } from '@/lib/signupIntegrity';
 
 import { MIN_ONBOARDING_INTERESTS, parseOnboardingPreferences, type OnboardingPreferences } from '@/lib/onboardingPreferences';
-import { advanceOnboardingTo, persistOnboardingPreferences, resumeOnboarding } from '@/lib/onboardingProgress';
+import { advanceOnboardingTo, finalizeSignupContact, persistOnboardingPreferences, resumeOnboarding } from '@/lib/onboardingProgress';
 
 type SignupData = StoredSignupData;
 
@@ -40,6 +40,12 @@ const MIN_INTERESTS = MIN_ONBOARDING_INTERESTS;
 const AI_NAME_SUGGESTIONS = ['Zeus', 'Nova', 'Atlas', 'Luna', 'Aria', 'Echo', 'Orion', 'Pixel'];
 
 export default function Onboarding() {
+  const { user } = useAuth();
+  // Chaque compte possède un état de formulaire et des traitements distincts.
+  return <OnboardingFlow key={user?.id ?? 'pending-signup'} />;
+}
+
+function OnboardingFlow() {
   const navigate = useNavigate();
   const { user, signUp, loading: authLoading } = useAuth();
   const [step, setStep] = useState<'interests' | 'ai-name' | 'creating' | 'find-friends'>('interests');
@@ -53,6 +59,10 @@ export default function Onboarding() {
   const [resumeError, setResumeError] = useState(false);
   const [resumeAttempt, setResumeAttempt] = useState(0);
   const creationInFlight = useRef(false);
+  const alive = useRef(true);
+  const [contactConflict, setContactConflict] = useState(false);
+  const [replacementPhone, setReplacementPhone] = useState('');
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const userId = user?.id;
   const signupPreferencesKey = JSON.stringify(parseOnboardingPreferences(user?.user_metadata?.onboarding_preferences));
   const [passwordForSignup, setPasswordForSignup] = useState<string>('');
@@ -82,23 +92,24 @@ export default function Onboarding() {
 
     setIsHydrating(true);
     setSignupData(null);
+    const draft = loadSignupDataRaw();
+    if (draft?.email.trim().toLowerCase() === user?.email?.trim().toLowerCase()) clearSignupData();
     void resumeOnboarding(userId, JSON.parse(signupPreferencesKey))
-      .then(({ state, preferences }) => {
+      .then(({ state, preferences, contactConflict: conflict }) => {
         if (cancelled) return;
         if (state.onboarding_completed) {
           navigate('/feed', { replace: true });
           return;
         }
-        if (preferences) {
-          setSelected(preferences.interests);
-          setAiName(preferences.aiName);
-        }
+        setContactConflict(!!conflict);
+        setSelected(preferences?.interests ?? []);
+        setAiName(preferences?.aiName ?? 'Zeus');
         setStep(state.onboarding_step >= 2 ? 'find-friends' : state.onboarding_step >= 1 ? 'ai-name' : 'interests');
       })
       .catch(() => { if (!cancelled) setResumeError(true); })
       .finally(() => { if (!cancelled) setIsHydrating(false); });
     return () => { cancelled = true; };
-  }, [userId, signupPreferencesKey, navigate, resumeAttempt]);
+  }, [userId, user?.email, signupPreferencesKey, navigate, resumeAttempt]);
 
   function normalizePhone(phone: string): string {
     let clean = phone.replace(/[\s\-().]/g, '');
@@ -108,13 +119,14 @@ export default function Onboarding() {
   }
 
   const searchPhones = async (phones: string[]) => {
-    if (!user || phones.length === 0) return;
+    if (!alive.current || !user || phones.length === 0) return;
     setSearchingContacts(true);
     try {
       const normalized = phones.map(normalizePhone);
       const { data, error } = await supabase.rpc('match_contacts_by_phone', {
         p_phone_numbers: normalized,
       });
+      if (!alive.current) return;
       if (error) throw error;
       const results: MatchedContact[] = (data || []).map((m: any) => ({
         user_id: m.user_id, name: m.name, avatar_url: m.avatar_url,
@@ -208,8 +220,10 @@ export default function Onboarding() {
     try {
       if (user) {
         await savePreferences(user.id);
+        if (!alive.current) return;
         await advanceOnboardingTo(user.id, 1);
       }
+      if (!alive.current) return;
       setStep('ai-name');
     } catch {
       toast({ title: 'Choix non enregistrés', description: 'Réessaie : tes thèmes restent sélectionnés.', variant: 'destructive' });
@@ -225,7 +239,9 @@ export default function Onboarding() {
       setIsSubmitting(true);
       try {
         await savePreferences(user.id, { interests: selected, aiName: chosenName });
+        if (!alive.current) return;
         await advanceOnboardingTo(user.id, 2);
+        if (!alive.current) return;
         setStep('find-friends');
       } catch {
         toast({ title: 'Choix non enregistrés', description: 'Réessaie pour continuer ton inscription.', variant: 'destructive' });
@@ -248,7 +264,7 @@ export default function Onboarding() {
       setPasswordForSignup('');
       return;
     }
-    if (creationInFlight.current) return;
+    if (creationInFlight.current || !alive.current) return;
     setShowPasswordPrompt(false);
 
     creationInFlight.current = true;
@@ -272,7 +288,8 @@ export default function Onboarding() {
       setSignupAttempted(true);
       const { error } = await signUp(signupData.email, verified.password, signupData.name, signupData.dateOfBirth, {
         interests: selected, aiName: aiName.trim(),
-      });
+      }, verified.phoneNumber);
+      if (!alive.current) return;
       if (error) {
         // Handle rate limit specifically
         if (error.message?.toLowerCase().includes('rate limit') || (error as any).status === 429) {
@@ -308,6 +325,7 @@ export default function Onboarding() {
       while (attempts < 10 && !newUser) {
         await new Promise(r => setTimeout(r, 500));
         const { data } = await supabase.auth.getUser();
+        if (!alive.current) return;
         newUser = data?.user;
         attempts++;
       }
@@ -326,17 +344,19 @@ export default function Onboarding() {
         throw new Error('La session a changé. Reconnecte-toi au compte que tu viens de créer.');
       }
 
-      // 3. Save phone number
-      if (verified.phoneNumber) {
-        await supabase.functions.invoke('save-phone', {
-          body: { phone_number: verified.phoneNumber },
-        }).catch(() => {});
+      const contactStatus = await finalizeSignupContact(newUser.id);
+      if (!alive.current) return;
+      if (contactStatus === 'conflict') {
+        clearSignupData();
+        navigate('/login', { replace: true, state: { from: '/onboarding' } });
+        return;
       }
 
       // 4. Save interests & AI name
       await savePreferences(newUser.id);
-
+      if (!alive.current) return;
       await advanceOnboardingTo(newUser.id, 2);
+      if (!alive.current) return;
       clearSignupData();
       setSignupData(null);
       setAccountCreated(true);
@@ -344,6 +364,7 @@ export default function Onboarding() {
 
       setStep('find-friends');
     } catch (err: any) {
+      if (!alive.current) return;
       toast({ title: 'Erreur', description: err.message, variant: 'destructive' });
       if (signupSucceeded) {
         clearSignupData();
@@ -363,6 +384,7 @@ export default function Onboarding() {
 
   const savePreferences = async (userId: string, preferences: OnboardingPreferences = { interests: selected, aiName }) => {
     await persistOnboardingPreferences(userId, preferences);
+    if (!alive.current) return;
     const chosenName = preferences.aiName.trim();
 
     // Update Zeus welcome DM to use the chosen AI name
@@ -402,6 +424,26 @@ export default function Onboarding() {
     }
   };
 
+  const handleContactChoice = async (skip: boolean) => {
+    if (!user || isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      const status = await finalizeSignupContact(user.id, skip ? undefined : replacementPhone, skip);
+      if (!alive.current) return;
+      if (status === 'conflict') {
+        toast({ title: 'Numéro indisponible', description: 'Choisis un autre numéro ou continue sans numéro.', variant: 'destructive' });
+        return;
+      }
+      setContactConflict(false);
+      setReplacementPhone('');
+      setResumeAttempt(attempt => attempt + 1);
+    } catch {
+      if (alive.current) toast({ title: 'Numéro non enregistré', description: 'Vérifie le numéro et réessaie, ou continue sans numéro.', variant: 'destructive' });
+    } finally {
+      if (alive.current) setIsSubmitting(false);
+    }
+  };
+
   const handleFinish = async () => {
     setIsSubmitting(true);
     if (!user) {
@@ -414,6 +456,7 @@ export default function Onboarding() {
         const { data, error } = await supabase.rpc('complete_onboarding', {
           _user_id: user.id,
         } as any);
+        if (!alive.current) return;
         if (error || data !== true) {
           console.error('[Onboarding] Server rejected completion:', error?.message);
           toast({ title: 'Erreur', description: 'Impossible de finaliser l\'onboarding. Vérifiez vos choix.', variant: 'destructive' });
@@ -445,6 +488,21 @@ export default function Onboarding() {
     );
   }
   if (!signupData && !user && !hasSignupData()) return <Navigate to="/signup" replace />;
+
+  if (contactConflict) {
+    return (
+      <div className="min-h-screen bg-background flex items-center justify-center px-4">
+        <div className="pulse-card p-6 max-w-lg space-y-4">
+          <h1 className="text-xl font-bold">Vérifie ton numéro de téléphone</h1>
+          <p>Ce numéro est déjà associé à un compte. Tu peux en saisir un autre ou continuer sans numéro.</p>
+          <Input type="tel" aria-label="Nouveau numéro de téléphone" value={replacementPhone}
+            onChange={event => setReplacementPhone(event.target.value)} disabled={isSubmitting} maxLength={25} />
+          <Button onClick={() => void handleContactChoice(false)} disabled={isSubmitting || !replacementPhone.trim()}>Enregistrer le numéro</Button>
+          <Button variant="outline" onClick={() => void handleContactChoice(true)} disabled={isSubmitting}>Continuer sans numéro</Button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-background flex flex-col items-center justify-center px-4 py-8">

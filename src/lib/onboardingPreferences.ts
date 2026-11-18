@@ -1,3 +1,5 @@
+import { isEligibleSignupBirthDate, normalizeSignupPhone } from './signupEligibility';
+
 export const ONBOARDING_INTEREST_VALUES = [
   'gaming', 'music', 'sport', 'news', 'education', 'science', 'wellbeing',
   'cooking', 'tech', 'art', 'lifestyle', 'comedy', 'travel',
@@ -23,12 +25,14 @@ export function parseOnboardingPreferences(value: unknown): OnboardingPreference
 }
 
 /** Choix de personnalisation uniquement : ces métadonnées ne donnent aucun droit. */
-export function signupProfileMetadata(name: string, dateOfBirth?: string, preferences?: OnboardingPreferences) {
+export function signupProfileMetadata(name: string, dateOfBirth?: string, preferences?: OnboardingPreferences, phoneNumber?: string) {
+  if (!isEligibleSignupBirthDate(dateOfBirth)) throw new Error('Vous devez avoir au moins 18 ans pour créer un compte personnel.');
   const parsed = preferences ? parseOnboardingPreferences(preferences) : null;
   if (preferences && !parsed) throw new Error('Choisis au moins trois thèmes et un nom pour ton IA.');
   return {
     name,
     date_of_birth: dateOfBirth,
     ...(parsed ? { onboarding_preferences: parsed } : {}),
+    ...(phoneNumber?.trim() ? { signup_contact: { phone_number: normalizeSignupPhone(phoneNumber) } } : {}),
   };
 }
