@@ -30,7 +30,6 @@ import { parseFeedControlAction, type FeedPreferenceCommand } from '@/lib/feedCo
 import {
   isBrowserVoiceSupported,
   prepareSpokenAssistantReply,
-  speakWithBrowserVoice,
   prepareBrowserVoiceInput,
   unlockZeusVoiceForSession,
 } from '@/lib/zeusVoice';
@@ -46,6 +45,14 @@ import { findZeusFriendRequests } from '@/lib/zeusFriendRequests';
 import { FONT_OPTIONS,TEXT_COLOR_OPTIONS,BG_COLOR_OPTIONS } from '@/hooks/useFeedCustomization';
 import { speakAndWaitWithBrowserVoice } from '@/lib/zeusVoice';
 import { ForSureVoiceHud } from '@/components/voice/ForSureVoiceHud';
+import { ZeusAvatar3D } from '@/components/ZeusAvatar3D';
+import {
+  DEFAULT_ZEUS_PERSONA,
+  reactZeusPersona,
+  resetZeusPersona,
+  type ZeusMood,
+  type ZeusPersonaState,
+} from '@/lib/zeusPersona';
 
 
 type Msg = { role: string; content: string; id?: string };
@@ -474,6 +481,8 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
   const [voiceHudError, setVoiceHudError] = useState<string | null>(null);
   const [voiceProcessing, setVoiceProcessing] = useState(false);
   const [voiceSpeaking,setVoiceSpeaking]=useState(false);
+  const [personaState,setPersonaState]=useState<ZeusPersonaState>(DEFAULT_ZEUS_PERSONA);
+  const [personaMood,setPersonaMood]=useState<ZeusMood>('joyful');
   const voiceAbortRef=useRef<AbortController|null>(null);
   const {execute:executeCommand}=useZeusCommands();
   const messagesRef=useRef(messages);messagesRef.current=messages;
@@ -500,6 +509,17 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
     if(previousActorRef.current===user?.id)return;
     previousActorRef.current=user?.id;conversationEpochRef.current++;hydratedConversationRef.current=null;pauseVoiceReply();setLoading(false);setVoiceProcessing(false);setPendingAction(null);setMessages([]);setConversationId(null);setVoiceHudOpen(false);setOpen(false);setExecutedActions(new Set());
   },[user?.id,pauseVoiceReply]);
+
+  useEffect(()=>{
+    const key=`forsure:zeus-persona:${user?.id??'guest'}`;
+    try{
+      const saved=localStorage.getItem(key);
+      if(saved)setPersonaState({...DEFAULT_ZEUS_PERSONA,...JSON.parse(saved)});
+    }catch{/* Corrupt local personality state falls back safely. */}
+  },[user?.id]);
+  useEffect(()=>{
+    try{localStorage.setItem(`forsure:zeus-persona:${user?.id??'guest'}`,JSON.stringify(personaState));}catch{/* Storage is optional. */}
+  },[personaState,user?.id]);
 
   const { data: conversations, refetch: refetchConversations } = useZeusConversations(zeusAgentId);
   const { data: loadedMessages } = useZeusMessages(conversationId);
@@ -593,6 +613,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
     setExecutedActions(new Set());
     setIsNewConversation(true);
     setActiveTab('chat');
+    setPersonaState(resetZeusPersona());setPersonaMood('joyful');
   }, [pauseVoiceReply]);
 
   const selectConversation = useCallback((id: string) => {
@@ -731,6 +752,15 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
   ): Promise<boolean> => {
     const text = overrideText || input.trim();
     if (!text || loading) return false;
+    const personaReaction=reactZeusPersona(personaState,text);
+    setPersonaState(personaReaction.state);setPersonaMood(personaReaction.mood);
+    if(personaReaction.intercept){
+      const reply=personaReaction.reply??'Je préfère arrêter cet échange.';
+      setMessages(previous=>[...previous,{role:'user',content:text},{role:'assistant',content:reply,id:crypto.randomUUID()}]);
+      setInput('');
+      if(options.fromVoice&&isBrowserVoiceSupported())await speakReply(reply,voiceAbortRef.current?.signal).catch(()=>undefined);
+      return true;
+    }
     if (options.fromVoice && (voiceAccessLoading || !voiceAllowed)) {
       setVoiceHudError('Les commandes vocales sont réservées aux créateurs avec un abonnement actif.');
       return false;
@@ -813,7 +843,13 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
       const resp = await fetch(`${supabaseUrl}/functions/v1/agent-chat`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ agent_id: zeusAgentId, conversation_id: user ? conversationId : null, message: userMsg.content, input_mode: options.fromVoice ? 'voice' : 'text' }),
+        body: JSON.stringify({
+          agent_id: zeusAgentId,
+          conversation_id: user ? conversationId : null,
+          message: userMsg.content,
+          input_mode: options.fromVoice ? 'voice' : 'text',
+          user_country: navigator.language.match(/-([A-Z]{2})$/i)?.[1]?.toUpperCase(),
+        }),
       });
       if(!isCurrent())return false;
 
@@ -928,6 +964,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
     voiceAllowed,
     voiceAccessLoading,
     queryClient,executeAction,preparePendingAction,speakReply,
+    personaState,
   ]);
 
   // Auto-send pending translate/rewrite messages
@@ -965,14 +1002,8 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
       setVoiceHudError('La synthèse vocale n’est pas disponible dans ce navigateur. La saisie reste utilisable.');
       return;
     }
-    const started = speakWithBrowserVoice(`Bonjour, je suis ${zeusName}. Je vous écoute.`, {
-      lang: voiceSettings.voice_lang,
-      rate: voiceSettings.voice_speed,
-      volume: voiceSettings.voice_volume,
-    });
-    if (!started) {
-      setVoiceHudError('La voix de Zeus n’a pas pu démarrer. Vérifiez le son du navigateur.');
-    }
+    void speakReply(`Bonjour, je suis ${zeusName}. Je vous écoute.`,voiceAbortRef.current?.signal)
+      .catch(()=>setVoiceHudError('La voix de Zeus n’a pas pu démarrer. Vérifiez le son du navigateur.'));
   }, [
     updateVoiceSettings,
     voiceSettings.voice_lang,
@@ -981,6 +1012,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
     zeusName,
     voiceAllowed,
     voiceAccessLoading,
+    speakReply,
   ]);
 
   const submitVoiceCommand = useCallback(async (command: string, source: 'voice' | 'text' = 'voice') => {
@@ -1035,6 +1067,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
 
   const guestCount = parseInt(localStorage.getItem('forsure-zeus-guest-count') || '0', 10);
   const guestLimitReached = !user && guestCount >= 3;
+  const avatarMood:ZeusMood=voiceSpeaking?'speaking':loading||voiceProcessing?'thinking':personaMood;
 
   const tabs = [
     { id: 'chat' as ActiveTab, icon: <MessageSquare className="w-3.5 h-3.5" />, label: 'Chat' },
@@ -1094,9 +1127,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
             <div className="px-4 py-3 border-b border-border bg-card">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-9 h-9 rounded-xl flex items-center justify-center bg-primary text-primary-foreground shadow-sm">
-                    <Zap className="w-4 h-4" />
-                  </div>
+                  <ZeusAvatar3D compact mood={avatarMood} speaking={voiceSpeaking} name={zeusName} />
                   {editingName ? (
                     <div className="flex items-center gap-1">
                       <Input value={newName} onChange={e => setNewName(e.target.value)} className="h-7 w-28 text-sm rounded-lg" maxLength={20} autoFocus onKeyDown={e => e.key === 'Enter' && handleRename()} />
@@ -1178,9 +1209,8 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
                 <div className="flex-1 overflow-y-auto px-3 py-3 space-y-3 min-h-0">
                   {messages.length === 0 && (
                     <div className="text-center py-4">
-                      <motion.div initial={{ scale: 0 }} animate={{ scale: 1 }} transition={{ type: 'spring', delay: 0.1 }}
-                        className="w-16 h-16 mx-auto mb-4 rounded-2xl flex items-center justify-center bg-primary/10 border border-primary/20">
-                        <Zap className="w-7 h-7 text-primary" />
+                      <motion.div initial={{ scale: 0 }} animate={{ scale: 1 }} transition={{ type: 'spring', delay: 0.1 }} className="mb-8">
+                        <ZeusAvatar3D mood={avatarMood} speaking={voiceSpeaking} name={zeusName} />
                       </motion.div>
                       <p className="text-sm font-semibold text-foreground">
                         {zeusName} <span className="text-muted-foreground font-normal">est en ligne</span>
@@ -1297,10 +1327,10 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
                   ) : (
                     <form onSubmit={e => { e.preventDefault(); sendMessage(); }} className="flex gap-2">
                       <Input ref={inputRef} value={input} onChange={e => setInput(e.target.value)}
-                        placeholder={!user ? `Essayez Zeus (${Math.max(0, 3 - guestCount)} restantes)...` : `Message ${zeusName}...`}
+                        placeholder={personaState.ended?'Conversation interrompue — démarrez-en une nouvelle':!user ? `Essayez Zeus (${Math.max(0, 3 - guestCount)} restantes)...` : `Message ${zeusName}...`}
                         className="flex-1 rounded-xl h-10 text-sm"
-                        disabled={loading || !zeusAgentId} />
-                      <Button type="submit" size="icon" disabled={!input.trim() || loading || !zeusAgentId}
+                        disabled={personaState.ended||loading || !zeusAgentId} />
+                      <Button type="submit" size="icon" disabled={personaState.ended||!input.trim() || loading || !zeusAgentId}
                         className="h-10 w-10 rounded-xl">
                         <Send className="w-4 h-4" />
                       </Button>
