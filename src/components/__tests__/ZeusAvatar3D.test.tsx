@@ -8,10 +8,10 @@ describe('ZeusAvatar3D', () => {
     expect(screen.getByRole('img', { name: /Zeux, en pleine réflexion/i })).toHaveClass('zeus-avatar-webgl--thinking');
   });
 
-  it('activates the WebGL speaking state while Zeus talks', () => {
+  it('animates the mascot speaking state while Zeus talks', () => {
     const { container } = render(<ZeusAvatar3D mood="calm" speaking name="Zeux" />);
     expect(screen.getByRole('img', { name: /Zeux, en train de parler/i })).toHaveClass('zeus-avatar-webgl--speaking');
-    expect(container.querySelector('canvas')).toBeInTheDocument();
+    expect(container.querySelector('img')).toHaveAttribute('src', '/zeux-mascot-v2.png');
   });
 
   it('renders the firm expression after abuse', () => {

@@ -619,14 +619,23 @@
   @keyframes zeus-blink { 0%,45%,48%,100%{transform:scaleY(1)} 46%,47%{transform:scaleY(.08)} }
   @media (prefers-reduced-motion: reduce) { .zeus-avatar-3d, .zeus-avatar-3d * { animation:none !important; } }
 
-  .zeus-avatar-webgl { position:relative; width:110px; height:135px; margin-inline:auto; border-radius:45%; background:radial-gradient(circle at 50% 48%,hsl(var(--primary)/.2),transparent 67%); filter:drop-shadow(0 13px 15px rgba(0,0,0,.2)); }
+  .zeus-avatar-webgl { position:relative; width:110px; height:135px; margin-inline:auto; border-radius:45%; filter:drop-shadow(0 13px 15px rgba(0,0,0,.2)); isolation:isolate; }
   .zeus-avatar-webgl--compact { width:38px; height:44px; margin:0; }
-  .zeus-avatar-webgl__canvas { position:absolute; inset:0; width:100%; height:100%; display:block; touch-action:none; }
-  .zeus-avatar-webgl__fallback { position:absolute; z-index:-1; inset:30% 20%; display:grid; place-items:center; border-radius:50%; color:white; font-weight:900; background:linear-gradient(145deg,hsl(var(--primary)),#312e81); }
+  .zeus-avatar-webgl__aura { position:absolute; z-index:-1; inset:15% 8% 4%; border-radius:50%; background:radial-gradient(circle,hsl(var(--primary)/.42),transparent 68%); filter:blur(10px); animation:zeux-aura 2.4s ease-in-out infinite; }
+  .zeus-avatar-webgl__mascot { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; object-position:center; user-select:none; transform-origin:50% 85%; animation:zeux-idle 2.8s ease-in-out infinite; }
   .zeus-avatar-webgl__status { position:absolute; left:50%; bottom:-17px; translate:-50% 0; white-space:nowrap; font-size:9px; color:hsl(var(--muted-foreground)); }
-  .zeus-avatar-webgl--annoyed,.zeus-avatar-webgl--ended { background:radial-gradient(circle at 50% 48%,hsl(var(--destructive)/.2),transparent 67%); }
+  .zeus-avatar-webgl--thinking .zeus-avatar-webgl__mascot { animation:zeux-thinking 1.7s ease-in-out infinite; }
+  .zeus-avatar-webgl--speaking .zeus-avatar-webgl__mascot { animation:zeux-speaking .42s ease-in-out infinite alternate; }
+  .zeus-avatar-webgl--annoyed .zeus-avatar-webgl__mascot,.zeus-avatar-webgl--ended .zeus-avatar-webgl__mascot { animation:zeux-annoyed .8s ease-in-out infinite alternate; filter:saturate(.72) hue-rotate(315deg); }
+  .zeus-avatar-webgl--annoyed .zeus-avatar-webgl__aura,.zeus-avatar-webgl--ended .zeus-avatar-webgl__aura { background:radial-gradient(circle,hsl(var(--destructive)/.38),transparent 68%); }
   .forsure-voice-zeus .zeus-avatar-webgl { width:132px; height:150px; filter:drop-shadow(0 16px 22px rgba(34,139,255,.32)); }
   .forsure-voice-zeus .zeus-avatar-webgl__status { display:none; }
+  @keyframes zeux-idle { 0%,100%{transform:translateY(1px) rotate(-1deg) scale(1)} 50%{transform:translateY(-5px) rotate(1deg) scale(1.025)} }
+  @keyframes zeux-speaking { from{transform:translateY(0) scale(1,.98) rotate(-1deg)} to{transform:translateY(-4px) scale(1.035,1.045) rotate(1deg)} }
+  @keyframes zeux-thinking { 0%,100%{transform:translateY(0) rotate(-3deg)} 50%{transform:translateY(-4px) rotate(4deg) scale(1.02)} }
+  @keyframes zeux-annoyed { from{transform:translateX(-1px) rotate(-2deg)} to{transform:translateX(1px) rotate(2deg)} }
+  @keyframes zeux-aura { 0%,100%{opacity:.55;transform:scale(.92)} 50%{opacity:1;transform:scale(1.08)} }
+  @media (prefers-reduced-motion: reduce) { .zeus-avatar-webgl * { animation:none !important; } }
 }
 
 @layer utilities {
