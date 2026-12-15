@@ -625,6 +625,8 @@
   .zeus-avatar-webgl__fallback { position:absolute; z-index:-1; inset:30% 20%; display:grid; place-items:center; border-radius:50%; color:white; font-weight:900; background:linear-gradient(145deg,hsl(var(--primary)),#312e81); }
   .zeus-avatar-webgl__status { position:absolute; left:50%; bottom:-17px; translate:-50% 0; white-space:nowrap; font-size:9px; color:hsl(var(--muted-foreground)); }
   .zeus-avatar-webgl--annoyed,.zeus-avatar-webgl--ended { background:radial-gradient(circle at 50% 48%,hsl(var(--destructive)/.2),transparent 67%); }
+  .forsure-voice-zeus .zeus-avatar-webgl { width:132px; height:150px; filter:drop-shadow(0 16px 22px rgba(34,139,255,.32)); }
+  .forsure-voice-zeus .zeus-avatar-webgl__status { display:none; }
 }
 
 @layer utilities {
