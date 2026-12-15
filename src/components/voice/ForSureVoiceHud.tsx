@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { motion, useReducedMotion } from 'framer-motion';
-import { Keyboard, Loader2, Mic2, ShieldCheck, Volume2, X, Zap, MessageSquare, Lock } from 'lucide-react';
+import { Keyboard, Loader2, Mic2, ShieldCheck, Volume2, X, MessageSquare, Lock } from 'lucide-react';
 import { createSpeechTurn, type BrowserRecognition } from '@/lib/voice/speechTurn';
 import { setZeusMicrophoneActive } from '@/lib/zeusVoice';
+import { ZeusAvatar3D } from '@/components/ZeusAvatar3D';
+import type { ZeusMood } from '@/lib/zeusPersona';
 
 export type VoiceHudStatus = 'ready' | 'listening' | 'processing' | 'error';
 
@@ -49,19 +50,6 @@ function readableRecognitionError(code?: string): string {
   return 'La dictée vocale est indisponible. Vous pouvez écrire votre demande.';
 }
 
-function Orbit({ className, duration, reverse = false }: { className: string; duration: number; reverse?: boolean }) {
-  const reduceMotion = useReducedMotion();
-
-  return (
-    <motion.div
-      aria-hidden="true"
-      className={className}
-      animate={reduceMotion ? undefined : { rotate: reverse ? -360 : 360 }}
-      transition={reduceMotion ? undefined : { duration, ease: 'linear', repeat: Infinity }}
-    />
-  );
-}
-
 export function ForSureVoiceHud({
   assistantName,
   errorMessage,
@@ -83,7 +71,6 @@ export function ForSureVoiceHud({
 }: ForSureVoiceHudProps) {
   const titleId = useId();
   const descriptionId = useId();
-  const reduceMotion = useReducedMotion();
   const recognitionRef = useRef<ReturnType<typeof createSpeechTurn> | null>(null);
   const submittingRef = useRef(false);
   const conversationActiveRef = useRef(false);
@@ -242,6 +229,15 @@ export function ForSureVoiceHud({
     },
   };
   const copy = stateCopy[activeError ? 'error' : status];
+  const avatarMood: ZeusMood = speaking
+    ? 'speaking'
+    : processing || status === 'processing'
+      ? 'thinking'
+      : activeError || status === 'error'
+        ? 'annoyed'
+        : status === 'listening'
+          ? 'calm'
+          : 'joyful';
 
   return (
     <section
@@ -285,18 +281,9 @@ export function ForSureVoiceHud({
       </header>
 
       <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-5 pb-3">
-        <div className="relative grid h-36 w-36 max-h-[30vh] max-w-[56vw] shrink-0 place-items-center sm:h-40 sm:w-40">
+        <div className="forsure-voice-zeus relative grid h-36 w-36 max-h-[30vh] max-w-[56vw] shrink-0 place-items-center sm:h-40 sm:w-40">
           <div aria-hidden="true" className="absolute inset-[14%] rounded-full bg-blue-400/15 blur-3xl" />
-          <Orbit className="absolute inset-0 rounded-full border border-dashed border-blue-300/25" duration={26} />
-          <Orbit className="absolute inset-[8%] rounded-full border-2 border-blue-300/30 [clip-path:polygon(0_0,64%_0,64%_20%,100%_20%,100%_100%,35%_100%,35%_80%,0_80%)]" duration={17} reverse />
-          <Orbit className="absolute inset-[18%] rounded-full border border-dotted border-cyan-200/50" duration={11} />
-          <motion.div
-            className="relative grid h-20 w-20 place-items-center rounded-full border border-blue-100/50 bg-[radial-gradient(circle_at_50%_38%,#d9f2ff_0%,#5ab2ff_30%,#176ee8_62%,#071d4b_100%)] shadow-[0_0_24px_rgba(72,158,255,0.65),0_0_70px_rgba(35,114,255,0.28),inset_0_0_22px_rgba(255,255,255,0.5)] sm:h-24 sm:w-24"
-            animate={reduceMotion ? undefined : status === 'listening' ? { scale: [1, 1.08, 1] } : { opacity: [0.8, 1, 0.8] }}
-            transition={reduceMotion ? undefined : { duration: status === 'listening' ? 1.1 : 1.8, ease: 'easeInOut', repeat: Infinity }}
-          >
-            {status === 'processing' ? <Loader2 className="h-8 w-8 animate-spin text-white" /> : status === 'listening' ? <Mic2 className="h-9 w-9 text-white" /> : <Zap className="h-9 w-9 fill-white/20 text-white" />}
-          </motion.div>
+          <ZeusAvatar3D mood={avatarMood} speaking={speaking} name={assistantName} />
         </div>
 
         <div aria-live="polite" className="mt-1 max-w-sm text-center">
