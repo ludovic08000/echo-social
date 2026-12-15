@@ -45,6 +45,7 @@ describe('ForSureVoiceHud', () => {
     renderHud();
 
     expect(screen.getByRole('dialog', { name: 'Bonjour, je suis Zeus' })).toHaveClass('fixed', 'inset-0', 'z-[100]');
+    expect(screen.getByRole('img', { name: 'Zeus, Jovial et positif' })).toBeInTheDocument();
     expect(screen.getByText('Confirmation requise')).toBeInTheDocument();
     expect(screen.getByText('Micro sur demande')).toBeInTheDocument();
     expect(screen.getByText('Pas d’audio stocké')).toBeInTheDocument();
