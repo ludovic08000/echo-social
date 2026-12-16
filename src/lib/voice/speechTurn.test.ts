@@ -19,9 +19,9 @@ function fixture() {
 afterEach(() => vi.useRealTimers());
 
 describe('one complete speech turn', () => {
-  it('uses the selected language and permits more than one phrase', () => {
+  it('uses a bounded single utterance compatible with iOS WebKit', () => {
     const { recognition } = fixture();
-    expect(recognition).toMatchObject({ lang: 'fr-FR', continuous: true, interimResults: true });
+    expect(recognition).toMatchObject({ lang: 'fr-FR', continuous: false, interimResults: true });
   });
   it('shows interim hypotheses without ever sending them automatically', () => {
     const { emit, callbacks, turn } = fixture();
@@ -58,6 +58,13 @@ describe('one complete speech turn', () => {
     recognition.onend?.();
     vi.advanceTimersByTime(2_000);
     expect(callbacks.onComplete).toHaveBeenCalledExactlyOnceWith('Montre-moi plus de science');
+  });
+  it('accepts an interim-only phrase when WebKit ends the turn without a final event', () => {
+    const { emit, recognition, callbacks } = fixture();
+    emit(['Montre-moi mes notifications', false]);
+    recognition.onend?.();
+    expect(callbacks.onComplete).toHaveBeenCalledExactlyOnceWith('Montre-moi mes notifications');
+    expect(callbacks.onError).not.toHaveBeenCalled();
   });
   it('keeps an unfinished phrase as a draft instead of sending a truncated command', () => {
     const { emit, recognition, callbacks } = fixture();
