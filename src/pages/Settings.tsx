@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { useUXMode } from '@/hooks/useUXMode';
-import { ArrowLeft, Palette, Heart, Brain, Accessibility, Smartphone } from 'lucide-react';
+import { ArrowLeft, Palette, Heart, Brain, Accessibility, Smartphone, CalendarDays } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from '@/lib/i18n';
 import { AppLayout } from '@/components/AppLayout';
@@ -16,6 +16,7 @@ import { DevicesPanel } from '@/components/settings/DevicesPanel';
 import { IdentityRotationPanel } from '@/components/settings/IdentityRotationPanel';
 import { MessagingPinGate } from '@/components/MessagingPinGate';
 import { Button } from '@/components/ui/button';
+import { ZeuxOrganizerPanel } from '@/components/settings/ZeuxOrganizerPanel';
 
 export default function Settings() {
   const navigate = useNavigate();
@@ -25,7 +26,7 @@ export default function Settings() {
   const requestedTab = searchParams.get('tab');
   const validTabs = new Set([
     'profile', 'appearance', 'wellbeing', 'content', 'accessibility',
-    'privacy', 'notifications', 'devices',
+    'privacy', 'notifications', 'devices', 'organizer',
   ]);
   const activeTab = requestedTab && validTabs.has(requestedTab) ? requestedTab : null;
 
@@ -154,6 +155,10 @@ export default function Settings() {
               </MessagingPinGate>
             </section>
           </div>
+        )}
+
+        {activeTab === 'organizer' && (
+          <div className="animate-fade-in"><section className="premium-card p-5"><h2 className="mb-4 flex items-center gap-2 text-sm font-semibold"><CalendarDays className="h-4 w-4 text-primary"/>Zeux organisateur</h2><ZeuxOrganizerPanel /></section></div>
         )}
       </div>
     </AppLayout>

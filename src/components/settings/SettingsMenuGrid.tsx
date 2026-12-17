@@ -1,4 +1,4 @@
-import { User, Palette, Heart, Brain, Accessibility, Users, Shield, Bell, ChevronRight, LogOut, Gamepad2, Trophy, Search, MessageCircle, Tv, Smartphone } from 'lucide-react';
+import { User, Palette, Heart, Brain, Accessibility, Users, Shield, Bell, ChevronRight, LogOut, Gamepad2, Trophy, Search, MessageCircle, Tv, Smartphone, CalendarDays } from 'lucide-react';
 import { useTranslation } from '@/lib/i18n';
 import { useAuth } from '@/lib/auth';
 import { Link, useNavigate } from 'react-router-dom';
@@ -24,6 +24,7 @@ const iconColors: Record<string, string> = {
   privacy: 'bg-teal-500/10 text-teal-500',
   notifications: 'bg-orange-500/10 text-orange-500',
   devices: 'bg-cyan-500/10 text-cyan-500',
+  organizer: 'bg-blue-500/10 text-blue-500',
 };
 
 const quickLinks = [
@@ -69,6 +70,7 @@ export function SettingsMenuGrid({ activeTab, onTabChange }: SettingsMenuGridPro
     { id: 'privacy', label: t('settings.privacy'), desc: t('settings.privacyDesc'), icon: Shield, guestAllowed: false },
     { id: 'notifications', label: t('settings.notifications'), desc: t('settings.notificationsDesc'), icon: Bell, guestAllowed: false },
     { id: 'devices', label: 'Appareils connectés', desc: 'Gérer et révoquer vos appareils', icon: Smartphone, guestAllowed: false },
+    { id: 'organizer', label: 'Zeux organisateur', desc: 'Agenda Google, hôtels et trajets', icon: CalendarDays, guestAllowed: false },
   ];
 
   const tabs = user ? allTabs : allTabs.filter(tab => tab.guestAllowed);

@@ -53,6 +53,7 @@ import {
   type ZeusMood,
   type ZeusPersonaState,
 } from '@/lib/zeusPersona';
+import { zeuxGoogleOrganizer } from '@/lib/zeuxGoogleOrganizer';
 
 
 type Msg = { role: string; content: string; id?: string };
@@ -60,7 +61,7 @@ type ActiveTab = 'chat' | 'algo' | 'history';
 type FeedAlgorithm = 'smart' | 'chronological' | 'friends_first';
 
 interface ActionBlock {
-  type: 'publish_post' | 'schedule_post' | 'create_story' | 'generate_image' | 'translate' | 'update_feed_config' | 'send_message' | 'start_call' | 'read_activity' | 'list_friend_requests' | 'show_friend_request_profile' | 'respond_friend_request' | 'update_feed_appearance';
+  type: 'publish_post' | 'schedule_post' | 'create_story' | 'generate_image' | 'translate' | 'update_feed_config' | 'send_message' | 'start_call' | 'read_activity' | 'list_friend_requests' | 'show_friend_request_profile' | 'respond_friend_request' | 'update_feed_appearance' | 'google_connect' | 'calendar_list' | 'calendar_create' | 'place_search' | 'compute_route';
   call_type?: 'audio'|'video';
   body?: string;
   caption?: string;
@@ -79,6 +80,14 @@ interface ActionBlock {
   background_color?: '' | '#0d0d1a' | '#1a1025' | '#f8f0ff' | '#fff0f5' | '#f0f9ff' | '#fefce8' | '#f5f5f4' | '#1c1917';
   summary?: string;
   command?: FeedPreferenceCommand;
+  query?: string;
+  origin?: string;
+  destination?: string;
+  travel_mode?: 'DRIVE'|'WALK'|'BICYCLE'|'TRANSIT';
+  start?: {dateTime:string;timeZone?:string};
+  end?: {dateTime:string;timeZone?:string};
+  location?: string;
+  description?: string;
 }
 
 interface ProductItem {
@@ -178,6 +187,11 @@ function ActionCard({ action, onExecute, executing, executed }: {
     create_story: { icon: <Sparkles className="w-3.5 h-3.5" />, label: 'Créer cette story' },
     generate_image: { icon: <Sparkles className="w-3.5 h-3.5" />, label: 'Générer image' },
     translate: { icon: <Globe className="w-3.5 h-3.5" />, label: 'Traduction' },
+    google_connect: { icon: <Globe className="w-3.5 h-3.5" />, label: 'Connecter Google' },
+    calendar_list: { icon: <Clock className="w-3.5 h-3.5" />, label: 'Lire mon agenda' },
+    calendar_create: { icon: <Clock className="w-3.5 h-3.5" />, label: 'Ajouter à mon agenda' },
+    place_search: { icon: <Search className="w-3.5 h-3.5" />, label: 'Rechercher ces lieux' },
+    compute_route: { icon: <Globe className="w-3.5 h-3.5" />, label: 'Calculer ce trajet' },
     update_feed_config: { icon: <Sliders className="w-3.5 h-3.5" />, label: 'Ajuster algorithme' },
     send_message: { icon: <MessageSquare className="w-3.5 h-3.5" />, label: `Envoyer à ${action.recipient_name || 'un ami'}` },
     start_call: { icon: <Radio className="w-3.5 h-3.5" />, label: `Appel ${action.call_type==='video'?'vidéo':'audio'}` },
@@ -663,6 +677,29 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
         }
         setExecutedActions(prev => new Set([...prev, msgIndex]));
         return {ok:true,message:'La traduction est copiée.'};
+      }
+
+      if(action.type==='google_connect'){
+        await zeuxGoogleOrganizer.connect();
+        return {ok:true,message:'Ouverture de la connexion Google sécurisée.'};
+      }
+      if(action.type==='calendar_list'){
+        const agenda=await zeuxGoogleOrganizer.listAgenda();
+        const items=(agenda.items||[]) as Array<any>;
+        const summary=items.length?items.slice(0,10).map(item=>`${item.start?.dateTime||item.start?.date||''} — ${item.summary||'Sans titre'}`).join('\n'):'Ton agenda est libre sur la période consultée.';
+        setExecutedActions(prev=>new Set([...prev,msgIndex]));return {ok:true,message:summary};
+      }
+      if(action.type==='calendar_create'){
+        const event=await zeuxGoogleOrganizer.createEvent({summary:action.summary,description:action.description,start:action.start,end:action.end,location:action.location},true) as any;
+        setExecutedActions(prev=>new Set([...prev,msgIndex]));return {ok:true,message:`Événement ajouté : ${event.summary||action.summary}.`};
+      }
+      if(action.type==='place_search'){
+        const result=await zeuxGoogleOrganizer.searchPlaces(action.query||'');const places=(result.places||[]) as Array<any>;
+        setExecutedActions(prev=>new Set([...prev,msgIndex]));return {ok:true,message:places.length?places.slice(0,8).map(place=>`${place.displayName?.text||'Lieu'} — ${place.formattedAddress||''}${place.rating?` — ${place.rating}/5`:''}`).join('\n'):'Aucun lieu correspondant trouvé.'};
+      }
+      if(action.type==='compute_route'){
+        const result=await zeuxGoogleOrganizer.computeRoute(action.origin||'',action.destination||'',action.travel_mode);const route=(result.routes||[])[0] as any;
+        setExecutedActions(prev=>new Set([...prev,msgIndex]));return {ok:true,message:route?`Trajet estimé : ${Math.round((route.distanceMeters||0)/100)/10} km, durée ${route.duration||'indisponible'}.`:'Aucun trajet trouvé.'};
       }
 
       // Les outils de contenu historiques partagent le droit de publication et une proposition encore active.
