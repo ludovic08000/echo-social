@@ -2,7 +2,7 @@
 -- no table privileges; Edge Functions use the service role after validating
 -- the caller's JWT. Token payloads are AES-GCM encrypted before insertion.
 create table if not exists public.zeux_google_connections (
-  user_id uuid primary key references auth.users(id) on delete cascade,
+  user_id uuid primary key references public.profiles(user_id) on delete cascade,
   google_subject text,
   google_email text,
   access_token_ciphertext text not null,
@@ -15,7 +15,7 @@ create table if not exists public.zeux_google_connections (
 
 create table if not exists public.zeux_google_oauth_states (
   state_hash text primary key,
-  user_id uuid not null references auth.users(id) on delete cascade,
+  user_id uuid not null references public.profiles(user_id) on delete cascade,
   redirect_path text not null default '/settings?tab=organizer',
   expires_at timestamptz not null,
   created_at timestamptz not null default now()

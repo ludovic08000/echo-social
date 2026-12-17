@@ -8,6 +8,8 @@ describe('Zeux Google organizer security architecture',()=>{
     expect(sql).toContain('access_token_ciphertext');
     expect(sql).toContain('enable row level security');
     expect(sql).toContain('revoke all on table public.zeux_google_connections from anon, authenticated');
+    expect(sql).toContain('references public.profiles(user_id) on delete cascade');
+    expect(sql).not.toContain('references auth.users');
   });
   it('requires a valid user and explicit confirmation for calendar writes',()=>{
     const fn=read('supabase/functions/zeux-google-organizer/index.ts');
