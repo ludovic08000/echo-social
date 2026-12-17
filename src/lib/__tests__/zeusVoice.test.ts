@@ -16,6 +16,8 @@ class TestUtterance {
   pitch = 1;
   volume = 1;
   voice: SpeechSynthesisVoice | null = null;
+  onstart:((event:SpeechSynthesisEvent)=>void)|null=null;
+  onboundary:((event:SpeechSynthesisEvent)=>void)|null=null;
 
   constructor(readonly text: string) {}
 }
@@ -103,6 +105,18 @@ describe('Zeus browser voice', () => {
       rate: 1.1,
       volume: 0.6,
     }));
+  });
+
+  it('emits mouth animation boundaries while browser speech is playing', () => {
+    const listener=vi.fn();window.addEventListener('zeux-lipsync',listener);
+    expect(speakWithBrowserVoice('Bonjour.')).toBe(true);
+    const utterance=speak.mock.calls[0][0] as SpeechSynthesisUtterance;
+    utterance.onstart?.({} as SpeechSynthesisEvent);
+    utterance.onboundary?.({charIndex:3} as SpeechSynthesisEvent);
+    utterance.onend?.({} as SpeechSynthesisEvent);
+    expect(listener).toHaveBeenCalled();
+    expect((listener.mock.calls.at(-1)?.[0] as CustomEvent).detail.open).toBe(false);
+    window.removeEventListener('zeux-lipsync',listener);
   });
 
   it('keeps assistant speech human-readable and never narrates action payloads', () => {

@@ -142,3 +142,6 @@ verify_jwt = false # Temporary operator import: disabled by default and guarded 
 
 [functions.voice-session]
 verify_jwt = false # The handler validates the bearer session and issues a short-lived, single-use ticket.
+
+[functions.zeux-google-organizer]
+verify_jwt = false # OAuth callback is public; every user action validates the bearer session inside the handler.

@@ -11,6 +11,12 @@ export interface BrowserVoiceOptions {
   pitch?: number;
   onEnd?: () => void;
   onError?: () => void;
+  onBoundary?: (charIndex:number) => void;
+}
+
+function emitLipSync(open:boolean,intensity=0):void {
+  if(typeof window==='undefined')return;
+  window.dispatchEvent(new CustomEvent('zeux-lipsync',{detail:{open,intensity}}));
 }
 
 function getSessionStorage(): Storage | null {
@@ -115,8 +121,12 @@ export function speakWithBrowserVoice(text: string, options: BrowserVoiceOptions
     synth.cancel();
 
     const utterance = new SpeechSynthesisUtterance(phrase);
-    utterance.onend = () => options.onEnd?.();
-    utterance.onerror = () => options.onError?.();
+    let fallbackTimer:ReturnType<typeof setInterval>|undefined;
+    const stopMouth=()=>{if(fallbackTimer)clearInterval(fallbackTimer);emitLipSync(false,0);};
+    utterance.onstart=()=>{emitLipSync(true,.55);fallbackTimer=setInterval(()=>emitLipSync(Math.random()>.34,.35+Math.random()*.65),115);};
+    utterance.onboundary=(event)=>{emitLipSync(true,.75);options.onBoundary?.(event.charIndex);};
+    utterance.onend = () => {stopMouth();options.onEnd?.();};
+    utterance.onerror = () => {stopMouth();options.onError?.();};
     const lang = options.lang || 'fr-FR';
     utterance.lang = lang;
     utterance.rate = options.rate ?? 1;
