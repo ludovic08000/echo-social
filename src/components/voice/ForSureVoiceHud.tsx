@@ -281,7 +281,7 @@ export function ForSureVoiceHud({
       </header>
 
       <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-5 pb-3">
-        <div className="forsure-voice-zeus relative grid h-36 w-36 max-h-[30vh] max-w-[56vw] shrink-0 place-items-center sm:h-40 sm:w-40">
+        <div className="forsure-voice-zeus relative grid h-56 w-56 max-h-[38vh] max-w-[78vw] shrink-0 place-items-center sm:h-64 sm:w-64">
           <div aria-hidden="true" className="absolute inset-[14%] rounded-full bg-blue-400/15 blur-3xl" />
           <ZeusAvatar3D mood={avatarMood} speaking={speaking} name={assistantName} />
         </div>
