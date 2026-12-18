@@ -4,6 +4,7 @@ import { createSpeechTurn, type BrowserRecognition } from '@/lib/voice/speechTur
 import { setZeusMicrophoneActive } from '@/lib/zeusVoice';
 import { ZeusAvatar3D } from '@/components/ZeusAvatar3D';
 import type { ZeusMood } from '@/lib/zeusPersona';
+import { ZeuxRealtimeSession, type ZeuxRealtimeState } from '@/lib/zeusRealtime';
 
 export type VoiceHudStatus = 'ready' | 'listening' | 'processing' | 'error';
 
@@ -76,10 +77,15 @@ export function ForSureVoiceHud({
   const conversationActiveRef = useRef(false);
   const listenAgainRef = useRef<() => void>(() => {});
   const dialogRef = useRef<HTMLElement | null>(null);
+  const liveSessionRef=useRef<ZeuxRealtimeSession|null>(null);
   const [status, setStatus] = useState<VoiceHudStatus>('ready');
+  const [liveState,setLiveState]=useState<ZeuxRealtimeState>('closed');
+  const [liveReply,setLiveReply]=useState('');
+  const [liveUnavailable,setLiveUnavailable]=useState(false);
   const [command, setCommand] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
   const speechSupported = getSpeechRecognitionConstructor() !== null;
+  const realtimeSupported = typeof RTCPeerConnection !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia);
   const activeError = errorMessage || localError;
 
   const stopRecognition = () => {
@@ -109,6 +115,7 @@ export function ForSureVoiceHud({
       onPauseListening?.();
       window.removeEventListener('keydown', handleKeyDown);
       stopRecognition();
+      liveSessionRef.current?.close();liveSessionRef.current=null;setZeusMicrophoneActive(false);
       document.body.style.overflow = previousOverflow;
       previousFocus?.focus();
     };
@@ -198,8 +205,22 @@ export function ForSureVoiceHud({
   };
   listenAgainRef.current=startListening;
 
+  const startLiveConversation=async()=>{
+    if(processing||liveSessionRef.current||!voiceAllowed)return;
+    conversationActiveRef.current=true;setLocalError(null);setLiveReply('');onPrepareListening?.();
+    const session=new ZeuxRealtimeSession({
+      onState:next=>{setLiveState(next);setZeusMicrophoneActive(next!=='closed'&&next!=='error');},
+      onUserText:text=>{if(text)setCommand(text);},
+      onAssistantText:text=>{if(text)setLiveReply(text);},
+      onError:message=>{setLiveState('error');setLocalError(message);setZeusMicrophoneActive(false);},
+    });
+    liveSessionRef.current=session;
+    try{await session.connect();}
+    catch(error){session.close();liveSessionRef.current=null;setLiveUnavailable(true);setLocalError(error instanceof Error?`${error.message}. Touchez à nouveau pour utiliser le mode vocal standard.`:'Live indisponible. Touchez à nouveau pour le mode standard.');}
+  };
+
   const pauseConversation=()=>{
-    conversationActiveRef.current=false;stopRecognition();onPauseListening?.();setStatus('ready');
+    conversationActiveRef.current=false;stopRecognition();liveSessionRef.current?.close();liveSessionRef.current=null;setLiveState('closed');setZeusMicrophoneActive(false);onPauseListening?.();setStatus('ready');
   };
 
   const stateCopy: Record<VoiceHudStatus, { eyebrow: string; title: string; detail: string }> = {
@@ -229,13 +250,15 @@ export function ForSureVoiceHud({
     },
   };
   const copy = stateCopy[activeError ? 'error' : status];
-  const avatarMood: ZeusMood = speaking
+  const realtimeSpeaking=liveState==='speaking';
+  const realtimeListening=liveState==='listening';
+  const avatarMood: ZeusMood = speaking||realtimeSpeaking
     ? 'speaking'
     : processing || status === 'processing'
       ? 'thinking'
       : activeError || status === 'error'
         ? 'annoyed'
-        : status === 'listening'
+        : status === 'listening'||realtimeListening
           ? 'calm'
           : 'joyful';
 
@@ -288,11 +311,11 @@ export function ForSureVoiceHud({
 
         <div aria-live="polite" className="mt-1 max-w-sm text-center">
           <p className="font-mono text-[9px] uppercase tracking-[0.32em] text-cyan-200/65">{copy.eyebrow}</p>
-          <h2 className="mt-2 text-xl font-semibold tracking-tight text-white" id={titleId}>{speaking ? `${assistantName} vous répond` : copy.title}</h2>
+          <h2 className="mt-2 text-xl font-semibold tracking-tight text-white" id={titleId}>{speaking||realtimeSpeaking ? `${assistantName} vous répond en direct` : realtimeListening?`${assistantName} vous écoute en direct`:liveState==='connecting'?'Connexion au direct…':copy.title}</h2>
           <p className="mt-1.5 text-xs leading-relaxed text-blue-100/60" id={descriptionId}>{copy.detail}</p>
         </div>
 
-        {reply && <div role="status" className="mt-4 max-h-32 w-full max-w-lg overflow-y-auto rounded-xl border border-blue-200/20 bg-white/5 px-4 py-3 text-sm leading-relaxed text-blue-50 whitespace-pre-wrap">{reply}</div>}
+        {(liveReply||reply) && <div role="status" className="mt-4 max-h-32 w-full max-w-lg overflow-y-auto rounded-xl border border-blue-200/20 bg-white/5 px-4 py-3 text-sm leading-relaxed text-blue-50 whitespace-pre-wrap">{liveReply||reply}</div>}
 
         {confirmation&&<div className="mt-3 w-full max-w-lg rounded-xl border border-blue-200/30 p-3 text-sm">
           <p className="max-h-32 overflow-y-auto whitespace-pre-wrap">{confirmation.preview}</p>
@@ -305,15 +328,15 @@ export function ForSureVoiceHud({
 
         <div className="mt-4 flex w-full max-w-sm flex-col gap-2">
           {onReadActivity && <button type="button" disabled={processing} onClick={()=>{pauseConversation();void onReadActivity();}} className="min-h-10 rounded-full border border-blue-300/25 px-4 text-xs">Lire mon bilan : messages et notifications</button>}
-          {(status==='listening'||processing||speaking) && <button type="button" onClick={pauseConversation} className="min-h-10 rounded-full border border-blue-300/25 px-4 text-xs">Mettre la conversation vocale en pause</button>}
+          {(liveState!=='closed'||status==='listening'||processing||speaking) && <button type="button" onClick={pauseConversation} className="min-h-10 rounded-full border border-blue-300/25 px-4 text-xs">Mettre la conversation vocale en pause</button>}
           <button
             className="inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-blue-300/35 bg-blue-400/15 px-5 text-xs font-semibold text-blue-50 transition hover:border-blue-200/70 hover:bg-blue-300/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-300 disabled:cursor-wait disabled:opacity-55"
             disabled={processing}
-            onClick={voiceAllowed ? startListening : onUpgrade}
+            onClick={voiceAllowed ? (liveUnavailable||!realtimeSupported?startListening:()=>void startLiveConversation()) : onUpgrade}
             type="button"
           >
-            {!voiceAllowed ? <Lock className="h-4 w-4" /> : status === 'listening' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mic2 className="h-4 w-4" />}
-            {!voiceAllowed ? 'Découvrir les commandes vocales Créateur' : status === 'listening' ? 'Terminer et envoyer' : speechSupported ? 'Parler à ' + assistantName : `Tester la voix de ${assistantName}`}
+            {!voiceAllowed ? <Lock className="h-4 w-4" /> : liveState==='connecting'||status === 'listening' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mic2 className="h-4 w-4" />}
+            {!voiceAllowed ? 'Découvrir les commandes vocales Créateur' : liveState==='connecting'?'Connexion…':realtimeListening||realtimeSpeaking?'Conversation Live active':status === 'listening' ? 'Terminer et envoyer' : liveUnavailable||!realtimeSupported?(speechSupported?'Parler à '+assistantName:`Tester la voix de ${assistantName}`):`Démarrer la conversation Live avec ${assistantName}`}
           </button>
 
           <label className="sr-only" htmlFor="forsure-voice-command">Votre demande à {assistantName}</label>

@@ -145,3 +145,6 @@ verify_jwt = false # The handler validates the bearer session and issues a short
 
 [functions.zeux-google-organizer]
 verify_jwt = false # OAuth callback is public; every user action validates the bearer session inside the handler.
+
+[functions.zeux-realtime-session]
+verify_jwt = false # The function validates the bearer session before minting an ephemeral OpenAI credential.
