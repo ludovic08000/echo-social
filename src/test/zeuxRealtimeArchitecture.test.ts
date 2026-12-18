@@ -22,4 +22,15 @@ describe('Zeux Realtime voice architecture',()=>{
     expect(client).toContain('echoCancellation:true');
     expect(client).not.toContain('OPENAI_API_KEY');
   });
+
+  it('drives the avatar mouth from the remote audio and tears the analyser down',()=>{
+    const client=read('src/lib/zeusRealtime.ts');
+    const lipSync=read('src/lib/voice/audioLipSync.ts');
+    expect(client).toContain('this.lipSync.attach(remoteStream)');
+    expect(client).toContain('this.lipSync.stop()');
+    expect(lipSync).toContain('getByteTimeDomainData');
+    expect(lipSync).toContain("new CustomEvent(LIP_SYNC_EVENT");
+    expect(lipSync).toContain('cancelAnimationFrame');
+    expect(lipSync).toContain('context.close()');
+  });
 });
