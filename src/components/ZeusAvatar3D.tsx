@@ -3,7 +3,7 @@ import { cn } from '@/lib/utils';
 import type { ZeusMood } from '@/lib/zeusPersona';
 
 interface ZeusAvatar3DProps { mood: ZeusMood; speaking?: boolean; compact?: boolean; name?: string; }
-const moodLabel: Record<ZeusMood, string> = { joyful:'Jovial et positif',calm:'Calme et disponible',thinking:'En pleine réflexion',speaking:'En train de parler',annoyed:'Pose une limite',ended:'Conversation interrompue' };
+const moodLabel: Record<ZeusMood, string> = { joyful:'Jovial et positif',excited:'Enthousiaste',empathetic:'Doux et rassurant',calm:'Calme et disponible',thinking:'En pleine réflexion',speaking:'En train de parler',annoyed:'Pose une limite',ended:'Conversation interrompue' };
 export function ZeusAvatar3D({ mood, speaking=false, compact=false, name='Zeus' }:ZeusAvatar3DProps){
   const effectiveMood=speaking?'speaking':mood;
   const [mouth,setMouth]=useState({open:false,intensity:0});
@@ -17,7 +17,7 @@ export function ZeusAvatar3D({ mood, speaking=false, compact=false, name='Zeus' 
     sleepTimer.current=setTimeout(()=>{setSleeping(true);wakeTimer.current=setTimeout(()=>setSleeping(false),6500);},18000);
     return()=>{clearTimeout(sleepTimer.current);clearTimeout(wakeTimer.current);};
   },[compact,effectiveMood,speaking]);
-  return <div data-mouth-open={speaking&&mouth.open?'true':'false'} data-sleeping={sleeping?'true':'false'} style={{'--zeux-mouth':String(mouth.intensity)} as CSSProperties} className={cn('zeus-avatar-webgl','zeux-avatar-live3d',compact&&'zeus-avatar-webgl--compact',`zeus-avatar-webgl--${effectiveMood}`)} role="img" aria-label={`${name}, ${sleeping?'endormi':moodLabel[effectiveMood]}`} title={sleeping?'Zeux dort':moodLabel[effectiveMood]}>
+  return <div data-character-mood={mood} data-mouth-open={speaking&&mouth.open?'true':'false'} data-sleeping={sleeping?'true':'false'} style={{'--zeux-mouth':String(mouth.intensity)} as CSSProperties} className={cn('zeus-avatar-webgl','zeux-avatar-live3d',compact&&'zeus-avatar-webgl--compact',`zeus-avatar-webgl--${mood}`,speaking&&'zeus-avatar-webgl--speaking')} role="img" aria-label={`${name}, ${sleeping?'endormi':speaking?`${moodLabel[mood]}, en train de parler`:moodLabel[effectiveMood]}`} title={sleeping?'Zeux dort':speaking?`${moodLabel[mood]} — parle`:moodLabel[effectiveMood]}>
     <span className="zeus-avatar-webgl__aura" aria-hidden="true" />
     <span className="zeux-creature" aria-hidden="true">
       <span className="zeux-tail"><i/><b/></span>

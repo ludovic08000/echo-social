@@ -4,6 +4,7 @@ import { createSpeechTurn, type BrowserRecognition } from '@/lib/voice/speechTur
 import { setZeusMicrophoneActive } from '@/lib/zeusVoice';
 import { ZeusAvatar3D } from '@/components/ZeusAvatar3D';
 import type { ZeusMood } from '@/lib/zeusPersona';
+import { inferZeusMood } from '@/lib/zeusEmotion';
 import { ZeuxRealtimeSession, type ZeuxRealtimeState } from '@/lib/zeusRealtime';
 
 export type VoiceHudStatus = 'ready' | 'listening' | 'processing' | 'error';
@@ -24,6 +25,7 @@ interface ForSureVoiceHudProps {
   onUpgrade?: () => void;
   onShowChat?: () => void;
   reply?: string;
+  mood?: ZeusMood;
   confirmation?: {preview:string;choices:{user_id:string;name:string}[];selected?:string};
   onChooseRecipient?: (id:string)=>void;
 }
@@ -67,6 +69,7 @@ export function ForSureVoiceHud({
   onUpgrade,
   onShowChat,
   reply,
+  mood = 'joyful',
   confirmation,
   onChooseRecipient,
 }: ForSureVoiceHudProps) {
@@ -81,6 +84,7 @@ export function ForSureVoiceHud({
   const [status, setStatus] = useState<VoiceHudStatus>('ready');
   const [liveState,setLiveState]=useState<ZeuxRealtimeState>('closed');
   const [liveReply,setLiveReply]=useState('');
+  const [liveMood,setLiveMood]=useState<ZeusMood>(mood);
   const [liveUnavailable,setLiveUnavailable]=useState(false);
   const [command, setCommand] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
@@ -211,7 +215,7 @@ export function ForSureVoiceHud({
     const session=new ZeuxRealtimeSession({
       onState:next=>{setLiveState(next);setZeusMicrophoneActive(next!=='closed'&&next!=='error');},
       onUserText:text=>{if(text)setCommand(text);},
-      onAssistantText:text=>{if(text)setLiveReply(text);},
+      onAssistantText:text=>{if(text){setLiveReply(text);setLiveMood(inferZeusMood(text,mood));}},
       onError:message=>{setLiveState('error');setLocalError(message);setZeusMicrophoneActive(false);},
     });
     liveSessionRef.current=session;
@@ -253,14 +257,14 @@ export function ForSureVoiceHud({
   const realtimeSpeaking=liveState==='speaking';
   const realtimeListening=liveState==='listening';
   const avatarMood: ZeusMood = speaking||realtimeSpeaking
-    ? 'speaking'
+    ? (liveReply ? liveMood : mood)
     : processing || status === 'processing'
       ? 'thinking'
       : activeError || status === 'error'
         ? 'annoyed'
         : status === 'listening'||realtimeListening
           ? 'calm'
-          : 'joyful';
+          : liveReply ? liveMood : mood;
 
   return (
     <section
@@ -306,7 +310,7 @@ export function ForSureVoiceHud({
       <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-5 pb-3">
         <div className="forsure-voice-zeus relative grid h-56 w-56 max-h-[38vh] max-w-[78vw] shrink-0 place-items-center sm:h-64 sm:w-64">
           <div aria-hidden="true" className="absolute inset-[14%] rounded-full bg-blue-400/15 blur-3xl" />
-          <ZeusAvatar3D mood={avatarMood} speaking={speaking} name={assistantName} />
+          <ZeusAvatar3D mood={avatarMood} speaking={speaking||realtimeSpeaking} name={assistantName} />
         </div>
 
         <div aria-live="polite" className="mt-1 max-w-sm text-center">

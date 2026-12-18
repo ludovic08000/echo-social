@@ -1,4 +1,4 @@
-export type ZeusMood = 'joyful' | 'calm' | 'thinking' | 'speaking' | 'annoyed' | 'ended';
+export type ZeusMood = 'joyful' | 'excited' | 'empathetic' | 'calm' | 'thinking' | 'speaking' | 'annoyed' | 'ended';
 
 export interface ZeusPersonaState {
   warmth: number;
