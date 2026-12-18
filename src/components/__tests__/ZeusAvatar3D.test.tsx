@@ -11,17 +11,18 @@ describe('ZeusAvatar3D', () => {
   it('animates the mascot speaking state while Zeus talks', () => {
     const { container } = render(<ZeusAvatar3D mood="calm" speaking name="Zeux" />);
     expect(screen.getByRole('img', { name: /Zeux, en train de parler/i })).toHaveClass('zeus-avatar-webgl--speaking');
-    expect(container.querySelector('img')).toHaveAttribute('src', '/zeux-mood-kind.png');
+    expect(container.querySelector('.zeux-creature')).toBeInTheDocument();
+    expect(container.querySelector('.zeux-head')).toBeInTheDocument();
   });
 
   it('renders the firm expression after abuse', () => {
     const { container } = render(<ZeusAvatar3D mood="annoyed" name="Zeux" />);
     expect(screen.getByRole('img', { name: /Zeux, pose une limite/i })).toHaveClass('zeus-avatar-webgl--annoyed');
-    expect(container.querySelector('img')).toHaveAttribute('src', '/zeux-mood-angry.png');
+    expect(container.querySelector('.zeux-brow--left')).toBeInTheDocument();
   });
 
   it('uses the vigilant guardian version while thinking', () => {
     const { container } = render(<ZeusAvatar3D mood="thinking" name="Zeux" />);
-    expect(container.querySelector('img')).toHaveAttribute('src', '/zeux-mood-guard.png');
+    expect(container.querySelector('.zeux-thought')).toBeInTheDocument();
   });
 });
