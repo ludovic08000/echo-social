@@ -51,6 +51,12 @@ describe('ForSureVoiceHud', () => {
     expect(screen.getByText('Pas d’audio stocké')).toBeInTheDocument();
   });
 
+  it('keeps the emotional character visible while Zeus is speaking', () => {
+    renderHud({ mood: 'empathetic', speaking: true, processing: true });
+    expect(screen.getByRole('img', { name: 'Zeus, Doux et rassurant, en train de parler' }))
+      .toHaveAttribute('data-character-mood', 'empathetic');
+  });
+
   it('starts recognition only after a direct tap and sends the final transcript directly to Zeus', async () => {
     vi.useFakeTimers();
     let finishReply!:()=>void;

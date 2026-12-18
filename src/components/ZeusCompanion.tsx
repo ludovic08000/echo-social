@@ -53,6 +53,7 @@ import {
   type ZeusMood,
   type ZeusPersonaState,
 } from '@/lib/zeusPersona';
+import { inferZeusMood, voiceExpressionForMood } from '@/lib/zeusEmotion';
 import { zeuxGoogleOrganizer } from '@/lib/zeuxGoogleOrganizer';
 
 
@@ -497,6 +498,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
   const [voiceSpeaking,setVoiceSpeaking]=useState(false);
   const [personaState,setPersonaState]=useState<ZeusPersonaState>(DEFAULT_ZEUS_PERSONA);
   const [personaMood,setPersonaMood]=useState<ZeusMood>('joyful');
+  const personaMoodRef=useRef<ZeusMood>('joyful');
   const voiceAbortRef=useRef<AbortController|null>(null);
   const {execute:executeCommand}=useZeusCommands();
   const messagesRef=useRef(messages);messagesRef.current=messages;
@@ -511,8 +513,9 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
     if(signal?.aborted)return;
     setVoiceSpeaking(true);
     try{
+      const expression=voiceExpressionForMood(personaMoodRef.current);
       const played=await speakAndWaitWithBrowserVoice(prepareSpokenAssistantReply(text,'Vérifie la proposition à l’écran.'),{
-        lang:voiceSettings.voice_lang,rate:voiceSettings.voice_speed,volume:voiceSettings.voice_volume,
+        lang:voiceSettings.voice_lang,rate:Math.min(2,Math.max(.5,voiceSettings.voice_speed*expression.rateMultiplier)),pitch:expression.pitch,volume:voiceSettings.voice_volume,
       },signal);
       if(!played&&!signal?.aborted)throw new Error('La lecture vocale n’a pas été confirmée. Relance le micro ou lis la réponse à l’écran.');
     }finally{setVoiceSpeaking(false);}
@@ -627,7 +630,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
     setExecutedActions(new Set());
     setIsNewConversation(true);
     setActiveTab('chat');
-    setPersonaState(resetZeusPersona());setPersonaMood('joyful');
+    setPersonaState(resetZeusPersona());personaMoodRef.current='joyful';setPersonaMood('joyful');
   }, [pauseVoiceReply]);
 
   const selectConversation = useCallback((id: string) => {
@@ -790,7 +793,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
     const text = overrideText || input.trim();
     if (!text || loading) return false;
     const personaReaction=reactZeusPersona(personaState,text);
-    setPersonaState(personaReaction.state);setPersonaMood(personaReaction.mood);
+    setPersonaState(personaReaction.state);personaMoodRef.current=personaReaction.mood;setPersonaMood(personaReaction.mood);
     if(personaReaction.intercept){
       const reply=personaReaction.reply??'Je préfère arrêter cet échange.';
       setMessages(previous=>[...previous,{role:'user',content:text},{role:'assistant',content:reply,id:crypto.randomUUID()}]);
@@ -832,6 +835,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
           reply=receipt.message;skipSpeech=pending!.action.type==='start_call'||!!receipt.navigateTo;setPendingAction(null);
         }
         if(!isCurrent())return false;
+        personaMoodRef.current=inferZeusMood(reply,personaMoodRef.current);setPersonaMood(personaMoodRef.current);
         setMessages(previous=>[...previous,{role:'user',content:text},{role:'assistant',content:reply,id:replyId}]);setInput('');
         if(options.fromVoice&&!skipSpeech)await speakReply(reply,voiceSignal);
         return true;
@@ -960,6 +964,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
         if(!isCurrent())return false;
         setMessages(previous=>previous.map(message=>message.id===assistantId?{...message,content:assistantContent}:message));
       }
+      personaMoodRef.current=inferZeusMood(assistantContent,personaMoodRef.current);setPersonaMood(personaMoodRef.current);
       // After guest response, show remaining count
       if (!user) {
         const remaining = 3 - parseInt(localStorage.getItem('forsure-zeus-guest-count') || '0', 10);
@@ -1446,6 +1451,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
           onUpgrade={() => { closeVoiceAssistant(); navigate('/creator'); }}
           onShowChat={closeVoiceAssistant}
           reply={latestReply}
+          mood={personaMood}
         />,
         document.body,
       )}
