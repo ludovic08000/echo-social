@@ -356,7 +356,12 @@ export function ForSureVoiceHud({
           <button
             className="inline-flex min-h-10 items-center justify-center gap-2 rounded-full border border-blue-300/25 bg-white/10 px-5 text-xs font-semibold text-blue-50 transition hover:border-blue-200/60 hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-300 disabled:cursor-not-allowed disabled:opacity-45"
             disabled={!command.trim() || processing}
-            onClick={() => void submit()}
+            onClick={() => {
+              // Keep this inside the real click: WebKit only unlocks delayed
+              // speech synthesis after audio was prepared by a user gesture.
+              if (voiceAllowed) onPrepareListening?.();
+              void submit(command, voiceAllowed ? 'voice' : 'text');
+            }}
             type="button"
           >
             {processing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Keyboard className="h-4 w-4" />}
