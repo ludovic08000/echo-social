@@ -98,6 +98,19 @@ describe('ForSureVoiceHud', () => {
     expect(onSubmitCommand).toHaveBeenCalledWith('Montre-moi plus de science', 'text');
   });
 
+  it('unlocks audio and reads typed commands aloud inside the voice experience', () => {
+    const onSubmitCommand = vi.fn();
+    renderHud({ onSubmitCommand, voiceAllowed: true });
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Votre demande à Zeus' }), {
+      target: { value: 'Réponds-moi à voix haute' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Envoyer à Zeus' }));
+
+    expect(callbacks.onPrepareListening).toHaveBeenCalledOnce();
+    expect(onSubmitCommand).toHaveBeenCalledWith('Réponds-moi à voix haute', 'voice');
+  });
+
   it('does not open the microphone for a non-creator and keeps text available', () => {
     (window as Window & { webkitSpeechRecognition?: typeof FakeRecognition }).webkitSpeechRecognition = FakeRecognition;
     const onUpgrade = vi.fn();

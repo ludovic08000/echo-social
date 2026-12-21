@@ -1057,12 +1057,14 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
     speakReply,
   ]);
 
-  const submitVoiceCommand = useCallback(async (command: string, source: 'voice' | 'text' = 'voice') => {
+  const submitVoiceCommand = useCallback(async (command: string, _source: 'voice' | 'text' = 'voice') => {
     setVoiceHudError(null);
     setVoiceProcessing(true);
     const signal=voiceAbortRef.current?.signal;
     const sourceEpoch=conversationEpochRef.current;
-    const completed = await sendMessage(command, { fromVoice: source === 'voice' });
+    // Everything submitted from the voice HUD must receive an audible answer,
+    // including typed fallback text when recognition is unavailable.
+    const completed = await sendMessage(command, { fromVoice: voiceAllowed });
     if(sourceEpoch!==conversationEpochRef.current)return;
     setVoiceProcessing(false);
     if(signal?.aborted)return;
@@ -1073,7 +1075,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
     }
     setVoiceHudError('La demande n’a pas pu être traitée. Réessayez ou envoyez-la dans le chat.');
     throw new Error('La demande n’a pas été confirmée.');
-  }, [sendMessage]);
+  }, [sendMessage,voiceAllowed]);
 
   const readActivityAloud=useCallback(async()=>{
     if(!user?.id){setVoiceHudError('Reconnecte-toi pour lire ton bilan.');return;}
