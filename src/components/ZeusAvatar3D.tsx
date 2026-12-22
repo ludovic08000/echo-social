@@ -17,7 +17,7 @@ export function ZeusAvatar3D({ mood, speaking=false, compact=false, name='Zeus' 
     sleepTimer.current=setTimeout(()=>{setSleeping(true);wakeTimer.current=setTimeout(()=>setSleeping(false),6500);},18000);
     return()=>{clearTimeout(sleepTimer.current);clearTimeout(wakeTimer.current);};
   },[compact,effectiveMood,speaking]);
-  return <div data-character-mood={mood} data-mouth-open={speaking&&mouth.open?'true':'false'} data-sleeping={sleeping?'true':'false'} style={{'--zeux-mouth':String(mouth.intensity)} as CSSProperties} className={cn('zeus-avatar-webgl','zeux-avatar-live3d',compact&&'zeus-avatar-webgl--compact',`zeus-avatar-webgl--${mood}`,speaking&&'zeus-avatar-webgl--speaking')} role="img" aria-label={`${name}, ${sleeping?'endormi':speaking?`${moodLabel[mood]}, en train de parler`:moodLabel[effectiveMood]}`} title={sleeping?'Zeux dort':speaking?`${moodLabel[mood]} — parle`:moodLabel[effectiveMood]}>
+  return <div data-character-mood={mood} data-mouth-open={speaking&&mouth.open?'true':'false'} data-sleeping={sleeping?'true':'false'} style={{'--zeux-mouth':String(mouth.intensity)} as CSSProperties} className={cn('zeus-avatar-webgl','zeus-avatar-live3d',compact&&'zeus-avatar-webgl--compact',`zeus-avatar-webgl--${mood}`,speaking&&'zeus-avatar-webgl--speaking')} role="img" aria-label={`${name}, ${sleeping?'endormi':speaking?`${moodLabel[mood]}, en train de parler`:moodLabel[effectiveMood]}`} title={sleeping?'Zeux dort':speaking?`${moodLabel[mood]} — parle`:moodLabel[effectiveMood]}>
     <span className="zeus-avatar-webgl__aura" aria-hidden="true" />
     <span className="zeux-creature" aria-hidden="true">
       <span className="zeux-tail"><i/><b/></span>

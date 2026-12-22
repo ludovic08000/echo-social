@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ZeusAvatar3D } from '@/components/ZeusAvatar3D';
 
@@ -10,9 +10,20 @@ describe('ZeusAvatar3D', () => {
 
   it('animates the mascot speaking state while Zeus talks', () => {
     const { container } = render(<ZeusAvatar3D mood="calm" speaking name="Zeux" />);
-    expect(screen.getByRole('img', { name: /Zeux, en train de parler/i })).toHaveClass('zeus-avatar-webgl--speaking');
+    const avatar = screen.getByRole('img', { name: /Zeux, .*en train de parler/i });
+    expect(avatar).toHaveClass(
+      'zeus-avatar-live3d',
+      'zeus-avatar-webgl--speaking',
+    );
     expect(container.querySelector('.zeux-creature')).toBeInTheDocument();
     expect(container.querySelector('.zeux-head')).toBeInTheDocument();
+    expect(container.querySelector('.zeus-avatar-webgl__mouth')).toBeInTheDocument();
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('zeux-lipsync', { detail: { open: true, intensity: 0.8 } }));
+    });
+    expect(avatar).toHaveAttribute('data-mouth-open', 'true');
+    expect(avatar).toHaveStyle('--zeux-mouth: 0.8');
   });
 
   it('renders the firm expression after abuse', () => {
