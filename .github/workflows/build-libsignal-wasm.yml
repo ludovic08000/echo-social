@@ -76,6 +76,13 @@ jobs:
           node scripts/verify-libsignal-wasm.mjs
           node scripts/verify-libsignal-native-wasm.mjs native/aegis-crypto/target/debug/deps/libaegis_crypto.so
           git rev-parse HEAD > src/lib/crypto/wasm/generated/source-sha.txt
+      - name: Test application with rebuilt browser engine
+        run: |
+          npm ci
+          npx vitest run src/lib/crypto/__tests__/webAegisEnclave.test.ts src/lib/crypto/__tests__/aegisPinRecoveryContinuity.test.ts src/lib/crypto/__tests__/aegisRecoveryProtocol.test.ts src/lib/crypto/__tests__/automaticDeviceApproval.test.ts src/lib/messaging/__tests__/deviceApprovalAccountSyncArchitecture.test.ts src/lib/messaging/__tests__/signalStyleRecoveryBoundary.test.ts src/lib/messaging/archive/__tests__/browserWipeRecovery.test.ts src/test/recoveryLoginApproval.test.ts
+          npm test
+          npm run build
+          npm audit --include=dev --audit-level=low
       - name: Upload verified browser bindings
         uses: actions/upload-artifact@v4
         with:
