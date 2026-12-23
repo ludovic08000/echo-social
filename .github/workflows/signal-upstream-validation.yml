@@ -1,7 +1,7 @@
 name: Signal upstream validation
 on:
   push:
-    branches: [experiment/glob-14]
+    branches: [experiment/glob-14, experiment/libsignal-0.110]
     paths: [.github/workflows/signal-upstream-validation.yml]
 permissions:
   contents: read
