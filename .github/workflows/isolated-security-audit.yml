@@ -1,0 +1,46 @@
+name: Isolated security audit
+on:
+  push:
+    branches: [experiment/glob-14]
+    paths: [.github/workflows/isolated-security-audit.yml]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: mkdir -p audit-evidence
+      - run: git rev-parse HEAD > audit-evidence/commit.txt
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Dependency audit
+        run: npm audit --include=dev --json > audit-evidence/npm-audit.json
+      - name: SBOM
+        if: always()
+        run: npm sbom --sbom-format=cyclonedx > audit-evidence/sbom.json
+      - name: Full ESLint
+        if: always()
+        run: npm exec eslint -- . --format json --output-file audit-evidence/eslint.json
+      - name: Semgrep
+        if: always()
+        run: |
+          python -m pip install semgrep
+          semgrep scan --config p/owasp-top-ten --config p/secrets --metrics off --error --json --output audit-evidence/semgrep.json .
+      - name: Rust dependency audit
+        if: always()
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --file native/aegis-crypto/Cargo.lock --json > audit-evidence/cargo-audit.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isolated-security-audit
+          path: audit-evidence/
+          retention-days: 7
+          if-no-files-found: error
