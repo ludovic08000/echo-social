@@ -1,0 +1,48 @@
+name: Persist validated libsignal 0.110
+on:
+  push:
+    branches: [experiment/libsignal-0.110]
+    paths: [.github/workflows/persist-libsignal-110.yml]
+permissions:
+  contents: write
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Three-way vendor migration
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev cmake protobuf-compiler libprotobuf-dev
+          git clone --branch v0.110.0 https://github.com/signalapp/libsignal.git /tmp/upstream
+          test "$(git -C /tmp/upstream rev-parse HEAD)" = 8e12b1526f34313ca1d5a59dcea355e47caecde8
+          git -C /tmp/upstream diff --binary v0.100.0 v0.110.0 > /tmp/upstream.patch
+          git apply --check --directory=third_party/libsignal /tmp/upstream.patch
+          git apply --directory=third_party/libsignal /tmp/upstream.patch
+      - name: Test upstream
+        working-directory: third_party/libsignal
+        run: cargo test --locked -p libsignal-protocol --all-features
+      - name: Resolve and audit native dependencies
+        working-directory: native/aegis-crypto
+        run: |
+          cargo generate-lockfile
+          cargo update -p pin-project-lite
+          cargo update -p serde
+          cargo +stable install cargo-audit --locked
+          cargo +stable audit --json > ../../cargo-audit-migration.json
+          cargo test --locked
+          cargo test --locked --release
+      - name: Persist tested candidate only
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add third_party/libsignal native/aegis-crypto/Cargo.lock
+          git commit -m "Migrate vendored libsignal to 0.110.0 with validated native lock"
+          git push origin HEAD:experiment/libsignal-0.110
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: migration-audit
+          path: cargo-audit-migration.json
