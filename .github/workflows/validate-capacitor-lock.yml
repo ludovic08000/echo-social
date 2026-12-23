@@ -1,0 +1,34 @@
+name: Validate Capacitor lock and persist
+on:
+  push:
+    branches: [experiment/glob-14]
+    paths: [.github/workflows/validate-capacitor-lock.yml]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - run: npm ci
+      - run: npm audit --include=dev --audit-level=low
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Verify native plugin versions
+        run: |
+          node -e 'const p=require("./package-lock.json").packages;for(const [n,v] of Object.entries({"@capacitor-community/contacts":"8.0.0","@capacitor/app":"8.1.1","@capacitor/preferences":"8.0.1","@capacitor/share":"8.0.1"})){if(p["node_modules/"+n]?.version!==v)throw Error(n)}'
+      - name: Persist validated lock
+        run: |
+          test "$GITHUB_REF" = refs/heads/experiment/glob-14
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add package-lock.json
+          git diff --cached --quiet || git commit -m 'chore: persist validated Capacitor plugin lock'
+          git push origin HEAD:refs/heads/experiment/glob-14
