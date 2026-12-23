@@ -3,7 +3,7 @@ on:
   push:
     branches: [fix/ci-lockfile-sync]
 permissions:
-  contents: read
+  contents: write
 jobs:
   repair:
     runs-on: ubuntu-latest
@@ -18,6 +18,15 @@ jobs:
           name: repaired-lockfile
           path: package-lock.json
       - run: npm ci
+      - name: Commit validated lockfile to repair branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package-lock.json
+          if ! git diff --cached --quiet; then
+            git commit -m "fix(ci): synchronize npm lockfile"
+            git push origin HEAD:refs/heads/fix/ci-lockfile-sync
+          fi
       - run: npm run typecheck
       - run: npm test
       - run: npm run security:audit
