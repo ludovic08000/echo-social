@@ -36,7 +36,15 @@ jobs:
           git -C /tmp/base add -A
           git -C /tmp/base diff --cached --binary > /tmp/local.patch
           if test -s /tmp/local.patch; then
-            git -C /tmp/upstream apply --3way /tmp/local.patch
+            if ! git -C /tmp/upstream apply --3way /tmp/local.patch; then
+              conflicts="$(git -C /tmp/upstream diff --name-only --diff-filter=U)"
+              test "$conflicts" = "acknowledgments/acknowledgments.html"
+              # Retain both attribution documents verbatim; do not discard local notices.
+              git -C /tmp/upstream show :2:acknowledgments/acknowledgments.html > /tmp/upstream/acknowledgments/acknowledgments.html
+              git -C /tmp/upstream show :3:acknowledgments/acknowledgments.html > /tmp/upstream/acknowledgments/acknowledgments-aegis-legacy.html
+              git -C /tmp/upstream add acknowledgments/acknowledgments.html acknowledgments/acknowledgments-aegis-legacy.html
+              test -z "$(git -C /tmp/upstream diff --name-only --diff-filter=U)"
+            fi
           fi
           # Preserve the existing vendoring scope; include new upstream files in Rust.
           python3 - <<'PY'
