@@ -1,0 +1,52 @@
+name: Rust security remediation
+on:
+  push:
+    branches: [experiment/glob-14]
+    paths: [.github/workflows/rust-security-remediation.yml]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-07-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install nightly-2026-07-15 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+          mkdir -p rust-evidence
+      - name: Resolve targeted security updates
+        working-directory: native/aegis-crypto
+        run: |
+          cargo update -p ctutils --precise 0.4.4
+          cargo update -p curve25519-dalek --precise 5.1.0
+          cargo update -p serde_json --precise 1.0.157
+          cargo update -p rustix@1.1.4 --precise 1.1.6
+          cargo update -p chacha20@0.10.1
+          cargo update -p pin-project-lite
+          cargo update -p serde
+      - name: Inspect dependency ancestry
+        if: always()
+        working-directory: native/aegis-crypto
+        run: cargo tree --locked > ../../rust-evidence/tree.txt
+      - name: Native libsignal tests
+        working-directory: native/aegis-crypto
+        run: cargo test --locked
+      - name: Audit resolved lock
+        if: always()
+        run: |
+          cargo +stable install cargo-audit --locked
+          cargo +stable audit --file native/aegis-crypto/Cargo.lock --json > rust-evidence/cargo-audit.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-remediation-evidence
+          path: |
+            native/aegis-crypto/Cargo.lock
+            rust-evidence/
+          if-no-files-found: error
