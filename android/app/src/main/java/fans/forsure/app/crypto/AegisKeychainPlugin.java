@@ -53,7 +53,10 @@ public final class AegisKeychainPlugin extends Plugin {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key());
         cipher.updateAAD(name.getBytes(StandardCharsets.UTF_8));
-        byte[] encrypted = cipher.doFinal(value.getBytes(StandardCharsets.UTF_8));
+        byte[] plaintext = value.getBytes(StandardCharsets.UTF_8);
+        byte[] encrypted;
+        try { encrypted = cipher.doFinal(plaintext); }
+        finally { java.util.Arrays.fill(plaintext, (byte) 0); }
         ByteBuffer blob = ByteBuffer.allocate(1 + cipher.getIV().length + encrypted.length);
         blob.put((byte) cipher.getIV().length).put(cipher.getIV()).put(encrypted);
         return Base64.encodeToString(blob.array(), Base64.NO_WRAP);
@@ -70,7 +73,9 @@ public final class AegisKeychainPlugin extends Plugin {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, iv));
         cipher.updateAAD(name.getBytes(StandardCharsets.UTF_8));
-        return new String(cipher.doFinal(encrypted), StandardCharsets.UTF_8);
+        byte[] plaintext = cipher.doFinal(encrypted);
+        try { return new String(plaintext, StandardCharsets.UTF_8); }
+        finally { java.util.Arrays.fill(plaintext, (byte) 0); }
     }
 
     @PluginMethod
