@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - experiment/glob-14
       - 'fix/**'
       - 'security/**'
       - codex/libsignal-node-windows-ci
