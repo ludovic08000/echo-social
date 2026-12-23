@@ -1,0 +1,49 @@
+name: Persist verified dependency lock
+on:
+  push:
+    branches: [experiment/glob-14]
+    paths: [.github/workflows/persist-verified-lock.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify-and-persist:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: glob-experiment-evidence
+          run-id: 51250786332
+          github-token: ${{ github.token }}
+          path: verified-evidence
+      - name: Verify exact validated lock
+        run: |
+          echo '1a19e66fdf0157a751411e23bbc6e08774848765d8078022fc0645312fe6828b  verified-evidence/package-lock.json' | sha256sum -c -
+          node -e 'if(require("./verified-evidence/npm-audit-after.json").metadata.vulnerabilities.total!==0)process.exit(1)'
+          git diff --exit-code c5abb1a60c6b184e7450d684b9404f6fcf164d21 -- package.json
+          cp verified-evidence/package-lock.json package-lock.json
+      - run: npm ci
+      - run: npm audit --include=dev --audit-level=low
+      - name: Persist exact lock on isolated branch
+        run: |
+          test "$GITHUB_REF" = refs/heads/experiment/glob-14
+          echo '1a19e66fdf0157a751411e23bbc6e08774848765d8078022fc0645312fe6828b  package-lock.json' | sha256sum -c -
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add package-lock.json
+          git diff --cached --quiet || git commit -m 'chore: persist verified zero-audit lockfile'
+          git push origin HEAD:refs/heads/experiment/glob-14
+      - name: Exercise Drizzle Kit with isolated schema
+        run: |
+          mkdir -p .ci-drizzle-smoke
+          printf '%s\n' 'import { pgTable, integer } from "drizzle-orm/pg-core"; export const smoke = pgTable("ci_smoke", { id: integer("id").primaryKey() });' > .ci-drizzle-smoke/schema.ts
+          ./node_modules/.bin/drizzle-kit --version
+          ./node_modules/.bin/drizzle-kit generate --dialect=postgresql --schema=./.ci-drizzle-smoke/schema.ts --out=./.ci-drizzle-smoke/migrations
+          grep -R 'ci_smoke' .ci-drizzle-smoke/migrations --include='*.sql'
