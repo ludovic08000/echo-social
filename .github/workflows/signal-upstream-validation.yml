@@ -1,0 +1,75 @@
+name: Signal upstream validation
+on:
+  push:
+    branches: [experiment/glob-14]
+    paths: [.github/workflows/signal-upstream-validation.yml]
+permissions:
+  contents: read
+jobs:
+  protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-07-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install nightly-2026-07-15 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler clang cmake
+      - working-directory: third_party/libsignal
+        run: cargo test --locked -p libsignal-protocol --all-features
+  cross-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-07-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install nightly-2026-07-15 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler clang cmake
+      - working-directory: third_party/libsignal/rust/protocol/cross-version-testing
+        run: |
+          cargo test
+          cargo tree > dependency-tree.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: signal-cross-version-evidence
+          path: third_party/libsignal/rust/protocol/cross-version-testing/Cargo.lock
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [interaction, sealed_sender_v2, session_management]
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-07-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install nightly-2026-07-15 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler clang cmake
+          cargo install cargo-fuzz --locked
+      - working-directory: third_party/libsignal/rust/protocol
+        run: |
+          set -o pipefail
+          cargo fuzz run ${{ matrix.target }} -- -runs=1000000 -max_total_time=600 2>&1 | tee fuzz-${{ matrix.target }}.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: signal-fuzz-${{ matrix.target }}
+          path: |
+            third_party/libsignal/rust/protocol/fuzz-*.log
+            third_party/libsignal/rust/protocol/fuzz/artifacts/
+            third_party/libsignal/rust/protocol/fuzz/Cargo.lock
