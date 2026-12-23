@@ -40,16 +40,8 @@ fi
 # same as the other CI jobs.
 npm run build
 
-# The repository currently carries a mixed Capacitor plugin lock (v7/v8).
-# SwiftPM cannot resolve one app when plugins require both
-# capacitor-swift-pm 7.x and 8.x. Normalize only the native packages consumed
-# by the generated iOS project to the same major as @capacitor/core/@capacitor/ios
-# (v8), without rewriting the repository lockfile during CI.
-npm install --no-save --package-lock=false \
-  @capacitor-community/contacts@8.0.0 \
-  @capacitor/app@8.1.1 \
-  @capacitor/preferences@8.0.1 \
-  @capacitor/share@8.0.1
+# Native plugins are pinned in the shared lockfile; never re-resolve them here.
+node -e 'for(const [n,v] of Object.entries({"@capacitor-community/contacts":"8.0.0","@capacitor/app":"8.1.1","@capacitor/preferences":"8.0.1","@capacitor/share":"8.0.1"})){if(require("./node_modules/"+n+"/package.json").version!==v)throw Error("Unexpected native plugin: "+n)}'
 
 # The historical repository contains app-target Swift sources but no generated
 # Xcode project. Preserve those sources while Capacitor creates the shell.
