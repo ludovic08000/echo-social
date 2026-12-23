@@ -184,6 +184,35 @@ describe('ACE Web', () => {
     expect(health.anchorPresent).toBe(true);
   });
 
+  it('refuses writes after anchor loss and preserves the sealed record', async () => {
+    await webAegisEnclaveSet('continuity', 'original');
+    await mutate([ANCHOR_STORE], async tx => {
+      await requestToPromise(tx.objectStore(ANCHOR_STORE).delete(ANCHOR_ID));
+    });
+    await expect(webAegisEnclaveSet('continuity', 'replacement')).rejects.toBeInstanceOf(WebAegisEnclaveAnchorMissingError);
+    await expect(webAegisEnclaveSet('new-key', 'replacement')).rejects.toBeInstanceOf(WebAegisEnclaveAnchorMissingError);
+    const db = await openDb();
+    const tx = db.transaction([ANCHOR_STORE, SECRET_STORE], 'readonly');
+    const [anchor, record] = await Promise.all([
+      requestToPromise(tx.objectStore(ANCHOR_STORE).get(ANCHOR_ID)),
+      requestToPromise(tx.objectStore(SECRET_STORE).get('continuity')),
+    ]);
+    db.close();
+    expect(anchor).toBeUndefined();
+    expect(record).toBeDefined();
+  });
+
+  it('rejects a sealed record transplanted to a different logical key', async () => {
+    await webAegisEnclaveSet('source-key', 'secret');
+    await mutate([SECRET_STORE], async tx => {
+      const store = tx.objectStore(SECRET_STORE);
+      const record = await requestToPromise(store.get('source-key'));
+      await requestToPromise(store.put({ ...record, id: 'target-key' }));
+    });
+    await expect(webAegisEnclaveGet('target-key')).rejects.toBeInstanceOf(WebAegisEnclaveIntegrityError);
+    expect(await webAegisEnclaveGet('source-key')).toBe('secret');
+  });
+
   it('fails closed when a protected browser primitive is replaced', async () => {
     const OriginalTextEncoder = globalThis.TextEncoder;
     class PatchedTextEncoder extends OriginalTextEncoder {}
