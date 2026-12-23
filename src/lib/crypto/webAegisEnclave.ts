@@ -23,6 +23,7 @@ interface WebEnclaveAnchorRecord {
   id: string;
   key: CryptoKey;
   createdAt: number;
+  revisions?: Array<{ key: string; revision: number; deleted: boolean }>;
 }
 
 interface WebEnclaveSecretRecord {
@@ -244,6 +245,56 @@ async function readSecret(key: string): Promise<WebEnclaveSecretRecord | undefin
   );
 }
 
+function revisionMarker(anchor: WebEnclaveAnchorRecord, key: string) {
+  return anchor.revisions?.find(entry => entry.key === key);
+}
+
+function assertRevision(anchor: WebEnclaveAnchorRecord, key: string, record: WebEnclaveSecretRecord | undefined): void {
+  const marker = revisionMarker(anchor, key);
+  if (marker && (marker.deleted ? !!record : !record || record.revision !== marker.revision)) {
+    throw new WebAegisEnclaveIntegrityError(key);
+  }
+}
+
+async function readState(key: string) {
+  return runTransaction([ANCHOR_STORE, SECRET_STORE], 'readonly', async tx => {
+    const [anchor, record] = await Promise.all([
+      requestToPromise<WebEnclaveAnchorRecord | undefined>(tx.objectStore(ANCHOR_STORE).get(ANCHOR_ID)),
+      requestToPromise<WebEnclaveSecretRecord | undefined>(tx.objectStore(SECRET_STORE).get(key)),
+    ]);
+    if (anchor) assertRevision(anchor, key, record);
+    return { anchor, record };
+  });
+}
+
+// Commit the high-water mark and record atomically. This protects record-only
+// rollback, not restoration of the entire origin storage including the anchor.
+async function commitRevision(key: string, expected: WebEnclaveSecretRecord | undefined,
+  expectedRevision: number, record: WebEnclaveSecretRecord | undefined): Promise<void> {
+  await runTransaction([ANCHOR_STORE, SECRET_STORE], 'readwrite', async tx => {
+    const anchors = tx.objectStore(ANCHOR_STORE);
+    const secrets = tx.objectStore(SECRET_STORE);
+    const [anchor, current] = await Promise.all([
+      requestToPromise<WebEnclaveAnchorRecord | undefined>(anchors.get(ANCHOR_ID)),
+      requestToPromise<WebEnclaveSecretRecord | undefined>(secrets.get(key)),
+    ]);
+    if (!anchor) throw new WebAegisEnclaveAnchorMissingError();
+    assertRevision(anchor, key, current);
+    const high = revisionMarker(anchor, key)?.revision ?? current?.revision ?? 0;
+    if (high !== expectedRevision || current?.revision !== expected?.revision) {
+      throw new WebAegisEnclaveIntegrityError(key);
+    }
+    const revision = record?.revision ?? high + 1;
+    if (!Number.isSafeInteger(revision) || revision <= high) throw new WebAegisEnclaveIntegrityError(key);
+    const revisions = (anchor.revisions ?? []).filter(entry => entry.key !== key);
+    revisions.push({ key, revision, deleted: !record });
+    await Promise.all([
+      requestToPromise(anchors.put({ ...anchor, revisions })),
+      requestToPromise(record ? secrets.put(record) : secrets.delete(key)),
+    ]);
+  });
+}
+
 async function hasAnySecret(): Promise<boolean> {
   const count = await runTransaction([SECRET_STORE], 'readonly', (tx) =>
     requestToPromise<number>(tx.objectStore(SECRET_STORE).count()),
@@ -303,13 +354,12 @@ async function requestPersistentStorage(): Promise<boolean> {
 
 export async function webAegisEnclaveGet(key: string): Promise<string | null> {
   requireBrowserPrimitives();
-  const record = await readSecret(key);
+  const { anchor, record } = await readState(key);
   if (!record) return null;
   if (record.version !== FORMAT_VERSION || !Number.isSafeInteger(record.revision) || record.revision < 1) {
     throw new WebAegisEnclaveIntegrityError(key);
   }
 
-  const anchor = await readAnchor();
   if (!anchor) throw new WebAegisEnclaveAnchorMissingError();
 
   const decryptWithAad = async (additionalData: Uint8Array): Promise<string> => {
@@ -351,9 +401,11 @@ export async function webAegisEnclaveSet(key: string, value: string): Promise<vo
 
   await withCrossContextWriteLock(async () => {
     requireBrowserPrimitives();
-    const anchor = await requireAnchorForExistingData();
-    const current = await readSecret(key);
-    const revision = (current?.revision ?? 0) + 1;
+    await requireAnchorForExistingData();
+    const { anchor, record: current } = await readState(key);
+    if (!anchor) throw new WebAegisEnclaveAnchorMissingError();
+    const high = revisionMarker(anchor, key)?.revision ?? current?.revision ?? 0;
+    const revision = high + 1;
     const iv = hardCrypto.getRandomValues(new Uint8Array(12));
     const plaintext = new hardGlobals.TextEncoder().encode(value);
     const ciphertext = await hardCrypto.encrypt(
@@ -377,9 +429,7 @@ export async function webAegisEnclaveSet(key: string, value: string): Promise<vo
       updatedAt: now,
     };
 
-    await runTransaction([SECRET_STORE], 'readwrite', (tx) =>
-      requestToPromise(tx.objectStore(SECRET_STORE).put(record)),
-    );
+    await commitRevision(key, current, high, record);
 
     const readback = await webAegisEnclaveGet(key);
     if (readback !== value) throw new WebAegisEnclaveIntegrityError(key);
@@ -390,9 +440,10 @@ export async function webAegisEnclaveRemove(key: string): Promise<void> {
   requireBrowserPrimitives();
   await withCrossContextWriteLock(async () => {
     requireBrowserPrimitives();
-    await runTransaction([SECRET_STORE], 'readwrite', (tx) =>
-      requestToPromise(tx.objectStore(SECRET_STORE).delete(key)),
-    );
+    const { anchor, record } = await readState(key);
+    if (!record) return;
+    if (!anchor) throw new WebAegisEnclaveAnchorMissingError();
+    await commitRevision(key, record, revisionMarker(anchor, key)?.revision ?? record.revision, undefined);
     if (await readSecret(key)) throw new WebAegisEnclaveIntegrityError(key);
   });
 }
