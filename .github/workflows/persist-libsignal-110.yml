@@ -18,9 +18,41 @@ jobs:
           sudo apt-get install -y clang libclang-dev cmake protobuf-compiler libprotobuf-dev
           git clone --branch v0.110.0 https://github.com/signalapp/libsignal.git /tmp/upstream
           test "$(git -C /tmp/upstream rev-parse HEAD)" = 8e12b1526f34313ca1d5a59dcea355e47caecde8
-          git -C /tmp/upstream diff --binary v0.100.0 v0.110.0 > /tmp/upstream.patch
-          git apply --check --directory=third_party/libsignal /tmp/upstream.patch
-          git apply --directory=third_party/libsignal /tmp/upstream.patch
+          # Reconstruct the local vendor delta against the original upstream tree.
+          git -C /tmp/upstream worktree add --detach /tmp/base v0.100.0
+          mkdir /tmp/vendor-local
+          cp -a third_party/libsignal/. /tmp/vendor-local/
+          # Apply local changes only for files actually present in the vendor snapshot.
+          python3 - <<'PY'
+          import pathlib, shutil
+          base=pathlib.Path('/tmp/base')
+          local=pathlib.Path('/tmp/vendor-local')
+          for p in local.rglob('*'):
+              if p.is_file() and '.git' not in p.relative_to(local).parts:
+                  q=base/p.relative_to(local)
+                  q.parent.mkdir(parents=True,exist_ok=True)
+                  shutil.copy2(p,q)
+          PY
+          git -C /tmp/base add -A
+          git -C /tmp/base diff --cached --binary > /tmp/local.patch
+          if test -s /tmp/local.patch; then
+            git -C /tmp/upstream apply --3way /tmp/local.patch
+          fi
+          # Preserve the existing vendoring scope; include new upstream files in Rust.
+          python3 - <<'PY'
+          import pathlib, shutil
+          dst=pathlib.Path('third_party/libsignal')
+          src=pathlib.Path('/tmp/upstream')
+          for p in list(dst.iterdir()):
+              q=src/p.name
+              if p.is_dir() and q.is_dir():
+                  shutil.rmtree(p)
+                  shutil.copytree(q,p,symlinks=True)
+              elif p.is_file() and q.is_file():
+                  shutil.copy2(q,p)
+          PY
+          test -f third_party/libsignal/rust/protocol/Cargo.toml
+          grep -F '"0.110.0"' third_party/libsignal/rust/core/src/version.rs
       - name: Test upstream
         working-directory: third_party/libsignal
         run: cargo test --locked -p libsignal-protocol --all-features
