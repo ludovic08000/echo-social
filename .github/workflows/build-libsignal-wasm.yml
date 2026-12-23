@@ -11,7 +11,7 @@ on:
       - scripts/libsignal-native-test-bridge.py
       - src/lib/crypto/wasm/generated/**
   push:
-    branches: [main, experiment/libsignal-0.110]
+    branches: [main, experiment/libsignal-0.110, fix/ace-continuity-hardening]
     paths:
       - .github/workflows/build-libsignal-wasm.yml
       - native/aegis-crypto/**
