@@ -34,3 +34,27 @@ fn native_serialized_store_round_trip() {
     .expect("reply decrypt");
     assert_eq!(reply_plaintext, b"ios vers android");
 }
+
+#[test]
+fn adversarial_ciphertext_integrity_and_replay() {
+    use crate::native_api::{bundle_create, message_decrypt, message_encrypt, session_establish, store_create};
+    let alice = store_create(1001).unwrap();
+    let bob = store_create(2001).unwrap();
+    let (bob, bundle) = bundle_create(&bob, 1, 11, 12, 13).unwrap();
+    let alice = session_establish(&alice, "alice", 1, "bob", 1, &bundle).unwrap();
+    let (_, kind, ciphertext) = message_encrypt(&alice, "alice", 1, "bob", 1, b"synthetic integrity test").unwrap();
+    for length in 0..ciphertext.len() {
+        assert!(message_decrypt(&bob, "bob", 1, "alice", 1, kind, &ciphertext[..length]).is_err(), "accepted truncated ciphertext at length {length}");
+    }
+    for index in 0..ciphertext.len() {
+        let mut mutated = ciphertext.clone();
+        mutated[index] ^= 1;
+        // Some serialized metadata may not be authenticated; never accept changed plaintext.
+        if let Ok((_, plaintext)) = message_decrypt(&bob, "bob", 1, "alice", 1, kind, &mutated) {
+            assert_eq!(plaintext, b"synthetic integrity test", "accepted altered plaintext");
+        }
+    }
+    let (bob, plaintext) = message_decrypt(&bob, "bob", 1, "alice", 1, kind, &ciphertext).unwrap();
+    assert_eq!(plaintext, b"synthetic integrity test");
+    assert!(message_decrypt(&bob, "bob", 1, "alice", 1, kind, &ciphertext).is_err(), "accepted replay");
+}
