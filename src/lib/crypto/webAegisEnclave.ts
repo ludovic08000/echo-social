@@ -323,7 +323,11 @@ export async function webAegisEnclaveGet(key: string): Promise<string | null> {
       anchor.key,
       record.ciphertext,
     );
-    return new hardGlobals.TextDecoder().decode(plaintext);
+    try {
+      return new hardGlobals.TextDecoder().decode(plaintext);
+    } finally {
+      new Uint8Array(plaintext).fill(0);
+    }
   };
 
   try {
@@ -351,6 +355,7 @@ export async function webAegisEnclaveSet(key: string, value: string): Promise<vo
     const current = await readSecret(key);
     const revision = (current?.revision ?? 0) + 1;
     const iv = hardCrypto.getRandomValues(new Uint8Array(12));
+    const plaintext = new hardGlobals.TextEncoder().encode(value);
     const ciphertext = await hardCrypto.encrypt(
       {
         name: 'AES-GCM',
@@ -359,8 +364,8 @@ export async function webAegisEnclaveSet(key: string, value: string): Promise<vo
         tagLength: 128,
       },
       anchor.key,
-      new hardGlobals.TextEncoder().encode(value),
-    );
+      plaintext,
+    ).finally(() => plaintext.fill(0));
     const now = Date.now();
     const record: WebEnclaveSecretRecord = {
       id: key,
