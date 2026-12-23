@@ -2,7 +2,10 @@ name: Deep cryptographic validation
 on:
   push:
     branches: [experiment/glob-14]
-    paths: [.github/workflows/crypto-deep-validation.yml]
+    paths:
+      - .github/workflows/crypto-deep-validation.yml
+      - native/aegis-crypto/**
+      - third_party/libsignal/**
 permissions:
   contents: read
 jobs:
