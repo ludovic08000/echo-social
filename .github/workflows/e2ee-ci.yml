@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - experiment/glob-14
+      - experiment/libsignal-0.110
       - 'fix/**'
       - 'security/**'
       - codex/libsignal-node-windows-ci
