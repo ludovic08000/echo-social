@@ -12,7 +12,7 @@ on:
       - src/lib/crypto/libsignalRuntime.ts
       - src/lib/crypto/libsignalProvisioning.ts
   push:
-    branches: [main, experiment/glob-14, experiment/libsignal-0.110]
+    branches: [main, experiment/glob-14, experiment/libsignal-0.110, fix/ace-continuity-hardening]
     paths:
       - package-lock.json
       - package.json
