@@ -28,11 +28,15 @@ public final class AegisKeychainPlugin extends Plugin {
         return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    private SecretKey key() throws Exception {
+    private synchronized SecretKey key() throws Exception {
         KeyStore store = KeyStore.getInstance(KEYSTORE);
         store.load(null);
         java.security.Key existing = store.getKey(KEY_ALIAS, null);
         if (existing instanceof SecretKey) return (SecretKey) existing;
+        // Never silently replace a lost anchor while sealed records survive.
+        if (existing != null || !records().getAll().isEmpty()) {
+            throw new IllegalStateException("AEGIS_ANCHOR_MISSING_OR_INVALID");
+        }
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE);
         KeyGenParameterSpec.Builder spec = new KeyGenParameterSpec.Builder(
             KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
