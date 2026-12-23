@@ -1,0 +1,45 @@
+name: Libsignal 0.110 migration
+on:
+  push:
+    branches: [experiment/libsignal-0.110]
+permissions:
+  contents: read
+jobs:
+  migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev cmake protobuf-compiler libprotobuf-dev
+          git clone --depth 1 --branch v0.110.0 https://github.com/signalapp/libsignal.git /tmp/libsignal
+          test "$(git -C /tmp/libsignal rev-parse HEAD)" = 8e12b1526f34313ca1d5a59dcea355e47caecde8
+          mkdir -p migration-evidence
+          diff -ru --exclude=.git third_party/libsignal/rust/protocol /tmp/libsignal/rust/protocol > migration-evidence/protocol.diff || test "$?" -eq 1
+          mv third_party/libsignal /tmp/libsignal-baseline
+          mv /tmp/libsignal third_party/libsignal
+      - name: Upstream protocol tests
+        working-directory: third_party/libsignal
+        run: cargo test --locked -p libsignal-protocol --all-features
+      - name: Resolve candidate lock and test Aegis
+        if: success() || failure()
+        working-directory: native/aegis-crypto
+        run: |
+          cargo generate-lockfile
+          cargo test --locked
+          cargo test --locked --release
+      - name: Audit candidate lock
+        if: always()
+        run: |
+          cargo +stable install cargo-audit --locked
+          cargo +stable audit --file native/aegis-crypto/Cargo.lock --json > migration-evidence/cargo-audit.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: libsignal-110-migration-evidence
+          path: |
+            migration-evidence/
+            native/aegis-crypto/Cargo.lock
