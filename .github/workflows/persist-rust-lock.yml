@@ -1,0 +1,32 @@
+name: Persist verified Rust lock
+on:
+  push:
+    branches: [experiment/glob-14]
+    paths: [.github/workflows/persist-rust-lock.yml]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  persist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-remediation-evidence
+          run-id: 51256989150
+          github-token: ${{ github.token }}
+          path: /tmp/rust-evidence
+      - name: Verify evidence and persist only tested lock
+        run: |
+          git diff --exit-code 001cc541cedd1329eeb9f2518c7eacf81f39ad1c HEAD -- native/aegis-crypto third_party/libsignal
+          echo '1634028c337cd13889d5f10d2d290159891d051fb1322977d403dce5609ec0c0  /tmp/rust-evidence/native/aegis-crypto/Cargo.lock' | sha256sum -c -
+          jq -e '.vulnerabilities.count == 0 and (.settings.ignore | length == 0)' /tmp/rust-evidence/rust-evidence/cargo-audit.json
+          cp /tmp/rust-evidence/native/aegis-crypto/Cargo.lock native/aegis-crypto/Cargo.lock
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git add native/aegis-crypto/Cargo.lock
+          git commit -m 'security: persist tested Rust dependency lock'
+          git push origin HEAD:experiment/glob-14
