@@ -213,6 +213,25 @@ describe('ACE Web', () => {
     expect(await webAegisEnclaveGet('source-key')).toBe('secret');
   });
 
+  it('documents the rollback boundary for a previously authenticated record', async () => {
+    await webAegisEnclaveSet('rollback-probe', 'old-synthetic-value');
+    const db = await openDb();
+    const old = await requestToPromise(db.transaction(SECRET_STORE, 'readonly').objectStore(SECRET_STORE).get('rollback-probe'));
+    db.close();
+    await webAegisEnclaveSet('rollback-probe', 'new-synthetic-value');
+    await mutate([SECRET_STORE], async tx => {
+      await requestToPromise(tx.objectStore(SECRET_STORE).put(old));
+    });
+    let outcome = 'rejected';
+    try {
+      outcome = (await webAegisEnclaveGet('rollback-probe')) === 'old-synthetic-value' ? 'rollback-accepted' : 'other';
+    } catch (error) {
+      expect(error).toBeInstanceOf(WebAegisEnclaveIntegrityError);
+    }
+    console.info('ACE_ROLLBACK_PROBE:', outcome);
+    expect(outcome).toBe('rejected');
+  });
+
   it('fails closed when a protected browser primitive is replaced', async () => {
     const OriginalTextEncoder = globalThis.TextEncoder;
     class PatchedTextEncoder extends OriginalTextEncoder {}
