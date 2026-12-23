@@ -1,0 +1,60 @@
+name: Aegis formal verification reference
+on:
+  push:
+    branches: [experiment/aegis-formal-verification]
+    paths: [.github/workflows/formal-verification.yml]
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Fetch pinned research sources
+        run: |
+          git clone https://github.com/google-deepmind/code-verification.git proof
+          git -C proof checkout --detach af5086ea93b3b41e989462d01991333ff78d5553
+          git clone --depth 1 --branch v0.105.4 https://github.com/signalapp/libsignal.git signal-reference
+          test "$(git -C signal-reference rev-parse HEAD)" = b2a5c30f3245c1bcad04b27b1e752a38321c793d
+          free -h
+          df -h
+      - name: Install Lean and Rust reference toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y elan protobuf-compiler
+          rustup toolchain install 1.98.1 --target aarch64-unknown-linux-gnu,aarch64-unknown-linux-musl --component rust-src,llvm-tools-preview
+          cd proof
+          elan toolchain install "$(cat lean-toolchain)"
+          lake --version
+      - name: Check reference prerequisites
+        run: |
+          command -v zig
+          zig version | grep -Fx 0.16.0
+          ld.lld --version | grep -F 22.1.8
+          test "$(awk '/MemTotal/ {print $2}' /proc/meminfo)" -ge 15728640
+      - name: Replay default proofs
+        working-directory: proof
+        run: |
+          set -o pipefail
+          export LIBSIGNAL_SRC="$GITHUB_WORKSPACE/signal-reference"
+          export LAKE_RESTORE_ARTIFACTS=true
+          export LEAN_NUM_THREADS=2
+          ulimit -S -s 524288
+          lake exe cache get
+          lake build 2>&1 | tee "$GITHUB_WORKSPACE/lean-reference.log"
+      - name: Replay binary proofs
+        working-directory: proof
+        run: |
+          export LIBSIGNAL_SRC="$GITHUB_WORKSPACE/signal-reference"
+          export LEAN_NUM_THREADS=2
+          ulimit -S -s 524288
+          ./scripts/cli-elf-stock --stdbin --build
+          ./scripts/cli-elf-stock --stdbin --verify-pin --lean-mod LibsignalBinary/Specifications/SignalSession/CliElf.lean
+          lake build CliElfLib
+          lake script run checkCliElfOwner
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lean-reference-log
+          path: lean-reference.log
+          if-no-files-found: warn
