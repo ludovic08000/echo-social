@@ -12,8 +12,10 @@ on:
       - src/lib/crypto/libsignalRuntime.ts
       - src/lib/crypto/libsignalProvisioning.ts
   push:
-    branches: [main]
+    branches: [main, experiment/glob-14]
     paths:
+      - package-lock.json
+      - package.json
       - .github/workflows/build-libsignal-android.yml
       - native/aegis-crypto/**
       - third_party/libsignal/**
