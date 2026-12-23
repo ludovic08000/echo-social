@@ -15,8 +15,10 @@ on:
       - src/lib/crypto/libsignalRuntime.ts
       - src/lib/crypto/libsignalProvisioning.ts
   push:
-    branches: [main, integrate-libsignal-native]
+    branches: [main, integrate-libsignal-native, experiment/glob-14]
     paths:
+      - package-lock.json
+      - package.json
       - .github/workflows/build-libsignal-ios.yml
       - scripts/bootstrap-ios-native.sh
       - scripts/integrate-ios-native.rb
