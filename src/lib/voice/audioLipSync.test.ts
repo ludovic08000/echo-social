@@ -24,4 +24,14 @@ describe('Realtime audio lip sync', () => {
     expect(frame.intensity).toBeGreaterThan(0);
     expect(frame.intensity).toBeLessThan(0.8);
   });
+
+  it.each([30, 60, 120])('closes in 100 ms of silence at %i Hz', hz => {
+    const silence = new Uint8Array(512).fill(128);
+    let frame = { open: true, intensity: 1 };
+    for (let i = 0; i < hz / 10; i++) {
+      frame = lipSyncFrameFromSamples(silence, frame.intensity, 1000 / hz);
+    }
+    expect(frame.open).toBe(false);
+    expect(frame.intensity).toBeCloseTo(Math.exp(-100 / 28), 5);
+  });
 });

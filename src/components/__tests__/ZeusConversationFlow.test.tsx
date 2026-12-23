@@ -34,10 +34,34 @@ beforeEach(()=>{
   f.rpc.mockImplementation(async(name:string,args?:{p_capability?:string})=>({error:null,data:name==='zeus_capability_state'?{allowed:true,requires_confirmation:!['activity.read','friend_requests.list','friend_requests.show_profile'].includes(args?.p_capability||''),revision:1,checked_at:new Date().toISOString()}:name==='zeus_claim_command'?{claimed:true}:name==='zeus_pending_friend_requests'?f.requests:name==='zeus_execute_personal_command'?{friendship_id:'88888888-8888-4888-8888-888888888888',requester_id:peer,decision:'accepted'}:name==='voice_command_access'?true:name==='zeus_find_contacts'?[{user_id:peer,name:'Nadège Exemple'},{user_id:'66666666-6666-4666-8666-666666666666',name:'Nadège Autre'}]:dm}));
   vi.stubGlobal('fetch',f.fetch);vi.stubGlobal('webkitSpeechRecognition',Recognition);
   vi.stubGlobal('SpeechSynthesisUtterance',class {volume=1;onend?:()=>void;constructor(public text:string){} });
-  vi.stubGlobal('speechSynthesis',{cancel:vi.fn(),getVoices:()=>[],speak:(utterance:{text:string;onend?:()=>void})=>{f.spoken.push(utterance.text);void Promise.resolve().then(()=>utterance.onend?.());}});
+  vi.stubGlobal('speechSynthesis',{cancel:vi.fn(),getVoices:()=>[],speak:(utterance:{text:string;onstart?:()=>void;onend?:()=>void})=>{
+    f.spoken.push(utterance.text);
+    void Promise.resolve().then(()=>{utterance.onstart?.();utterance.onend?.();});
+  }});
   Object.defineProperty(HTMLElement.prototype,'scrollIntoView',{configurable:true,value:vi.fn()});
 });
 afterEach(()=>{cleanup();vi.useRealTimers();vi.unstubAllGlobals();localStorage.clear();});
+it('waits for the browser to start the voice and stops the visible mouth on pause', async () => {
+  let speech!: SpeechSynthesisUtterance;
+  vi.spyOn(window.speechSynthesis, 'speak').mockImplementation(utterance => {
+    if (utterance.text) speech = utterance;
+  });
+  f.fetch.mockImplementation(async () => model({ type: 'publish_post', body: 'Une belle journée' }));
+  open();
+  await say('Prépare une publication');
+  const avatar = within(screen.getByRole('dialog')).getByRole('img');
+  expect(speech.text).toBeTruthy();
+  expect(avatar).not.toHaveClass('zeus-avatar-webgl--speaking');
+  expect(avatar).toHaveAttribute('data-mouth-open', 'false');
+  act(() => speech.onstart?.({} as SpeechSynthesisEvent));
+  expect(avatar).toHaveClass('zeus-avatar-webgl--speaking');
+  expect(avatar).toHaveAttribute('data-mouth-open', 'true');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /en pause/ })); });
+  act(() => speech.onboundary?.({ charIndex: 0 } as SpeechSynthesisEvent));
+  expect(avatar).not.toHaveClass('zeus-avatar-webgl--speaking');
+  expect(avatar).toHaveAttribute('data-mouth-open', 'false');
+  expect(Recognition.current.start).toHaveBeenCalledOnce();
+});
 it('carries a real UI voice request through disambiguation and confirmation into the encrypted send hook',async()=>{
   f.fetch.mockImplementation(async()=>model({type:'send_message',recipient_name:'Nadège',message_text:'Salut, ça va ?'}));
   open();await say('Envoie à Nadège : salut, ça va ?');

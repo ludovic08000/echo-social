@@ -623,8 +623,6 @@
   .zeus-avatar-webgl--compact { width:38px; height:44px; margin:0; }
   .zeus-avatar-webgl__aura { position:absolute; z-index:-1; inset:15% 8% 4%; border-radius:50%; background:radial-gradient(circle,hsl(var(--primary)/.42),transparent 68%); filter:blur(10px); animation:zeux-aura 2.4s ease-in-out infinite; }
   .zeus-avatar-webgl__mascot { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; object-position:center; user-select:none; transform-origin:50% 72%; animation:zeux-idle 2.8s ease-in-out infinite; transition:opacity .22s ease,filter .3s ease; }
-  .zeus-avatar-webgl__mouth { position:absolute; z-index:2; left:43.9%; top:35.4%; width:12.2%; height:calc(2.5% + var(--zeux-mouth,0) * 6%); border-radius:45% 45% 55% 55%; transform:scaleY(.18); transform-origin:50% 0; opacity:0; background:radial-gradient(ellipse at 50% 78%,#f47c91 0 24%,#351522 28% 100%); box-shadow:inset 0 1px 1px rgba(255,255,255,.28),0 0 6px rgba(24,7,18,.45); transition:transform 70ms linear,opacity 70ms linear; }
-  .zeus-avatar-webgl[data-mouth-open="true"] .zeus-avatar-webgl__mouth { opacity:1; transform:scaleY(calc(.55 + var(--zeux-mouth,0) * .75)); }
   .zeus-avatar-webgl__status { position:absolute; left:50%; bottom:-17px; translate:-50% 0; white-space:nowrap; font-size:9px; color:hsl(var(--muted-foreground)); }
   .zeus-avatar-webgl--thinking .zeus-avatar-webgl__mascot { animation:zeux-thinking 1.7s ease-in-out infinite; }
   .zeus-avatar-webgl--speaking .zeus-avatar-webgl__mascot { animation:zeux-speaking .42s ease-in-out infinite alternate; }
@@ -659,11 +657,14 @@
   .zeux-eye i { position:absolute; left:32%; top:22%; width:45%; height:62%; border-radius:50%; background:radial-gradient(circle at 63% 28%,#fff 0 9%,#20efff 11% 25%,#176fd0 28% 52%,#06142d 56%); box-shadow:0 0 8px #19e7ff; animation:zeux-pupil-look 7s ease-in-out infinite; }
   .zeux-brow { position:absolute; z-index:6; top:27%; width:29%; height:7%; border-radius:999px; background:#07142c; transition:transform .25s; }.zeux-brow--left{left:17%;transform:rotate(7deg)}.zeux-brow--right{right:17%;transform:rotate(-7deg)}
   .zeux-muzzle { position:absolute; z-index:5; left:29%; top:59%; width:43%; height:29%; border-radius:50%; background:radial-gradient(circle at 50% 10%,#f5fbff,#a8d1df 67%,#7195ae); box-shadow:inset 0 -6px 8px #6285a1; }
-  .zeux-nose { position:absolute; z-index:8; left:44%; top:57%; width:13%; height:10%; border-radius:55% 55% 65% 65%; background:radial-gradient(circle at 35% 25%,#8feeff,#14253e 58%,#030713); }
-  .zeus-avatar-live3d .zeus-avatar-webgl__mouth { position:absolute;z-index:9;left:37%;top:70%;width:27%;height:10%;display:block;opacity:1;border:0;border-bottom:3px solid #351522;border-radius:0 0 55% 55%;background:transparent;box-shadow:0 2px 2px rgba(6,3,12,.18);transform:scaleY(.5) translateZ(64px);transform-origin:50% 15%;transition:transform 55ms linear,background 55ms linear,border 55ms linear; }
-  .zeus-avatar-live3d[data-mouth-open="true"] .zeus-avatar-webgl__mouth { border:2px solid #351522;border-top-width:3px;border-radius:42% 42% 55% 55%;background:radial-gradient(ellipse at 50% 88%,#ff789b 0 22%,#351522 27% 100%);box-shadow:inset 0 2px 4px #120711,0 2px 3px rgba(6,3,12,.28);transform:scaleY(calc(.58 + var(--zeux-mouth,0) * 1.15)) translateZ(64px); }
-  .zeus-avatar-live3d .zeus-avatar-webgl__mouth i { position:absolute;left:24%;right:24%;bottom:7%;height:30%;border-radius:50%;background:#ff91aa;opacity:0;transition:opacity 55ms linear; }
-  .zeus-avatar-live3d[data-mouth-open="true"] .zeus-avatar-webgl__mouth i { opacity:1; }
+  /* Le nez et les lèvres restent dans le même plan que le museau quand la tête pivote. */
+  .zeux-muzzle > .zeux-nose {
+    position:absolute; left:35%; top:-7%; width:30%; height:34%;
+    border-radius:55% 55% 65% 65%; background:radial-gradient(circle at 35% 25%,#8feeff,#14253e 58%,#030713);
+  }
+  .zeux-muzzle > .zeus-avatar-webgl__mouth {
+    position:absolute; left:19%; top:34%; width:62%; height:51%; pointer-events:none;
+  }
   .zeux-leg { z-index:6; top:75%; width:24%; height:22%; border-radius:45% 45% 55% 55%; background:linear-gradient(135deg,#294f82,#07142e); box-shadow:inset -6px -8px 9px #040918,inset 4px 3px 6px #4c86c2; transform-origin:50% 0; }.zeux-leg i{position:absolute;left:-5%;bottom:-8%;width:110%;height:44%;border-radius:50%;background:linear-gradient(#bfe9f3,#6e9cb8);}
   .zeux-leg--left{left:24%}.zeux-leg--right{right:22%}
   .zeux-tail { z-index:-1; right:-8%; top:48%; width:43%; height:35%; border:15px solid #173b6d; border-left-color:transparent;border-bottom-color:#168ee7;border-radius:50%; transform:rotate(-24deg) translateZ(-18px); transform-origin:15% 65%; animation:zeux-tail-wag 2.4s ease-in-out infinite; }.zeux-tail i,.zeux-tail b{position:absolute;right:-20%;top:-30%;width:45%;height:46%;border-radius:50% 8%;background:#1bcff1;box-shadow:0 0 12px #17bfff;transform:rotate(38deg)}.zeux-tail b{right:4%;top:-8%;transform:rotate(6deg) scale(.8);background:#296aa9}

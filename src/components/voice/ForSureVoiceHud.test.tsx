@@ -2,6 +2,21 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ForSureVoiceHud } from './ForSureVoiceHud';
+import type { ZeuxRealtimeCallbacks } from '@/lib/zeusRealtime';
+
+const live = vi.hoisted(() => ({ callbacks: null as ZeuxRealtimeCallbacks | null, close: vi.fn() }));
+vi.mock('@/lib/zeusRealtime', () => ({
+  ZeuxRealtimeSession: class {
+    constructor(callbacks: ZeuxRealtimeCallbacks) { live.callbacks = callbacks; }
+    connect() { live.callbacks?.onState('listening'); }
+    close = live.close;
+  },
+}));
+
+function enableLive() {
+  vi.stubGlobal('RTCPeerConnection', class {});
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: vi.fn() } });
+}
 
 class FakeRecognition {
   static current: FakeRecognition | null = null;
@@ -35,12 +50,70 @@ function renderHud(overrides: Partial<ComponentProps<typeof ForSureVoiceHud>> = 
 afterEach(() => {
   delete (window as Window & { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition;
   FakeRecognition.current = null;
+  live.callbacks = null;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
   callbacks.onSubmitCommand.mockReset();
   vi.useRealTimers();
 });
 
 describe('ForSureVoiceHud', () => {
+  it.each(['pause', 'hidden', 'revoked'])('stops Live and ignores its late events after %s', reason => {
+    enableLive();
+    const { rerender } = renderHud({ voiceAllowed: true });
+    expect(live.callbacks).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Démarrer la conversation Live/ }));
+    act(() => {
+      live.callbacks?.onState('speaking');
+      window.dispatchEvent(new CustomEvent('zeux-lipsync', { detail: { open: true, intensity: 1 } }));
+    });
+    expect(screen.getByRole('img')).toHaveAttribute('data-mouth-open', 'true');
+    if (reason === 'pause') fireEvent.click(screen.getByRole('button', { name: /en pause/ }));
+    if (reason === 'hidden') {
+      vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+      fireEvent(document, new Event('visibilitychange'));
+    }
+    if (reason === 'revoked') rerender(<ForSureVoiceHud assistantName="Zeus" {...callbacks} voiceAllowed={false} />);
+    expect(live.close).toHaveBeenCalledOnce();
+    act(() => {
+      live.callbacks?.onState('speaking');
+      live.callbacks?.onAssistantText?.('Ancienne réponse');
+      live.callbacks?.onError?.('Ancienne erreur');
+    });
+    expect(screen.getByRole('img')).toHaveAttribute('data-mouth-open', 'false');
+    expect(screen.queryByText(/Ancienne/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Conversation Live active')).not.toBeInTheDocument();
+  });
+
+  it('releases Live before a typed voice reply and clears the previous transcript', async () => {
+    enableLive();
+    renderHud({ voiceAllowed: true });
+    fireEvent.click(screen.getByRole('button', { name: /Démarrer la conversation Live/ }));
+    act(() => live.callbacks?.onAssistantText?.('Réponse Live'));
+    expect(screen.getByText('Réponse Live')).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Bonjour' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Envoyer à Zeus' })); });
+    expect(live.close).toHaveBeenCalledBefore(callbacks.onSubmitCommand);
+    expect(callbacks.onSubmitCommand).toHaveBeenCalledWith('Bonjour', 'voice');
+    expect(screen.queryByText('Réponse Live')).not.toBeInTheDocument();
+  });
+
+  it('offers the standard voice after Live playback fails without opening a second microphone', () => {
+    enableLive();
+    vi.stubGlobal('webkitSpeechRecognition', FakeRecognition);
+    renderHud({ voiceAllowed: true });
+    fireEvent.click(screen.getByRole('button', { name: /Démarrer la conversation Live/ }));
+    act(() => {
+      live.callbacks?.onState('closed');
+      live.callbacks?.onError?.('Lecture bloquée.');
+    });
+    expect(screen.getByText(/Lecture bloquée/)).toBeInTheDocument();
+    expect(FakeRecognition.current).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Parler à Zeus' }));
+    expect(FakeRecognition.current?.start).toHaveBeenCalledOnce();
+  });
+
   it('explains the confirmation boundary before a voice command can act', () => {
     renderHud();
 
