@@ -500,6 +500,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
   const [personaMood,setPersonaMood]=useState<ZeusMood>('joyful');
   const personaMoodRef=useRef<ZeusMood>('joyful');
   const voiceAbortRef=useRef<AbortController|null>(null);
+  const playbackRef = useRef(0);
   const {execute:executeCommand}=useZeusCommands();
   const messagesRef=useRef(messages);messagesRef.current=messages;
   const hydratedConversationRef=useRef<string|null>(null);
@@ -508,17 +509,33 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
   const pendingActionRef=useRef(pendingAction);pendingActionRef.current=pendingAction;
   const { voiceSettings, updateVoiceSettings } = useVoiceSettings();
   const { data: voiceAllowed = false, isPending: voiceAccessLoading } = useVoiceCommandAccess();
-  const pauseVoiceReply=useCallback(()=>{voiceAbortRef.current?.abort();setVoiceSpeaking(false);},[]);
+  const pauseVoiceReply=useCallback(()=>{
+    playbackRef.current++;
+    voiceAbortRef.current?.abort();
+    setVoiceSpeaking(false);
+  },[]);
   const speakReply=useCallback(async(text:string,signal?:AbortSignal)=>{
     if(signal?.aborted)return;
-    setVoiceSpeaking(true);
+    if (!isBrowserVoiceSupported()) {
+      setVoiceHudError('La synthèse vocale n’est pas disponible dans ce navigateur. La saisie reste utilisable.');
+      return;
+    }
+    const playback = ++playbackRef.current;
+    setVoiceSpeaking(false);
     try{
       const expression=voiceExpressionForMood(personaMoodRef.current);
       const played=await speakAndWaitWithBrowserVoice(prepareSpokenAssistantReply(text,'Vérifie la proposition à l’écran.'),{
+        onStart: () => {
+          if (playback === playbackRef.current && !signal?.aborted) setVoiceSpeaking(true);
+        },
         lang:voiceSettings.voice_lang,rate:Math.min(2,Math.max(.5,voiceSettings.voice_speed*expression.rateMultiplier)),pitch:expression.pitch,volume:voiceSettings.voice_volume,
       },signal);
-      if(!played&&!signal?.aborted)throw new Error('La lecture vocale n’a pas été confirmée. Relance le micro ou lis la réponse à l’écran.');
-    }finally{setVoiceSpeaking(false);}
+      if(!played && playback === playbackRef.current && !signal?.aborted) {
+        setVoiceHudError('La lecture vocale n’a pas démarré ou a été interrompue. Vérifiez le son du navigateur.');
+      }
+    } finally {
+      if (playback === playbackRef.current) setVoiceSpeaking(false);
+    }
   },[voiceSettings.voice_lang,voiceSettings.voice_speed,voiceSettings.voice_volume]);
   useEffect(()=>()=>voiceAbortRef.current?.abort(),[]);
   const previousActorRef=useRef(user?.id);
@@ -798,7 +815,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
       const reply=personaReaction.reply??'Je préfère arrêter cet échange.';
       setMessages(previous=>[...previous,{role:'user',content:text},{role:'assistant',content:reply,id:crypto.randomUUID()}]);
       setInput('');
-      if(options.fromVoice&&isBrowserVoiceSupported())await speakReply(reply,voiceAbortRef.current?.signal).catch(()=>undefined);
+      if(options.fromVoice)await speakReply(reply,voiceAbortRef.current?.signal);
       return true;
     }
     if (options.fromVoice && (voiceAccessLoading || !voiceAllowed)) {
@@ -978,7 +995,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
           });
         }
       }
-      if (options.fromVoice && isBrowserVoiceSupported()) {
+      if (options.fromVoice) {
         await speakReply(prepareSpokenAssistantReply(
           assistantContent,
           'J’ai préparé une proposition. Vérifiez-la et confirmez toute action à l’écran.',
@@ -988,7 +1005,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
     } catch (err: any) {
       if(!isCurrent())return false;
       setMessages(prev => [...prev, { role: 'assistant', content: `❌ ${err.message}` }]);
-      if (options.fromVoice && isBrowserVoiceSupported()) {
+      if (options.fromVoice) {
         await speakReply('Je n’ai pas pu traiter cette demande. Vérifiez le message affiché.',voiceSignal).catch(()=>undefined);
       }
       return false;
@@ -1031,26 +1048,21 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
 
   const prepareVoiceListening = useCallback(() => {
     if (!voiceAllowed || voiceAccessLoading) return;
-    voiceAbortRef.current?.abort();voiceAbortRef.current=new AbortController();
+    pauseVoiceReply();
+    voiceAbortRef.current=new AbortController();
+    setVoiceHudError(null);
     updateVoiceSettings({ voice_enabled: true });
     unlockZeusVoiceForSession();
     prepareBrowserVoiceInput();
-  }, [voiceAllowed, voiceAccessLoading, updateVoiceSettings]);
+  }, [voiceAllowed, voiceAccessLoading, updateVoiceSettings, pauseVoiceReply]);
 
   const speakVoiceIntro = useCallback(() => {
     if (!voiceAllowed || voiceAccessLoading) return;
-    updateVoiceSettings({ voice_enabled: true });
-    if (!isBrowserVoiceSupported() || !unlockZeusVoiceForSession()) {
-      setVoiceHudError('La synthèse vocale n’est pas disponible dans ce navigateur. La saisie reste utilisable.');
-      return;
-    }
+    prepareVoiceListening();
     void speakReply(`Bonjour, je suis ${zeusName}. Je vous écoute.`,voiceAbortRef.current?.signal)
       .catch(()=>setVoiceHudError('La voix de Zeus n’a pas pu démarrer. Vérifiez le son du navigateur.'));
   }, [
-    updateVoiceSettings,
-    voiceSettings.voice_lang,
-    voiceSettings.voice_speed,
-    voiceSettings.voice_volume,
+    prepareVoiceListening,
     zeusName,
     voiceAllowed,
     voiceAccessLoading,
@@ -1111,7 +1123,7 @@ export function ZeusCompanion({ inline = false }: { inline?: boolean } = {}) {
 
   const guestCount = parseInt(localStorage.getItem('forsure-zeus-guest-count') || '0', 10);
   const guestLimitReached = !user && guestCount >= 3;
-  const avatarMood:ZeusMood=voiceSpeaking?'speaking':loading||voiceProcessing?'thinking':personaMood;
+  const avatarMood: ZeusMood = !voiceSpeaking && (loading || voiceProcessing) ? 'thinking' : personaMood;
 
   const tabs = [
     { id: 'chat' as ActiveTab, icon: <MessageSquare className="w-3.5 h-3.5" />, label: 'Chat' },

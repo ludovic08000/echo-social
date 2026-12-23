@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Keyboard, Loader2, Mic2, ShieldCheck, Volume2, X, MessageSquare, Lock } from 'lucide-react';
 import { createSpeechTurn, type BrowserRecognition } from '@/lib/voice/speechTurn';
 import { setZeusMicrophoneActive } from '@/lib/zeusVoice';
@@ -92,12 +92,29 @@ export function ForSureVoiceHud({
   const realtimeSupported = typeof RTCPeerConnection !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia);
   const activeError = errorMessage || localError;
 
-  const stopRecognition = () => {
+  const stopRecognition = useCallback(() => {
     const recognition = recognitionRef.current;
     recognitionRef.current = null;
     if (!recognition) return;
     recognition.abort();
-  };
+  }, []);
+
+  const closeLive = useCallback(() => {
+    const session = liveSessionRef.current;
+    if (!session) return;
+    liveSessionRef.current = null;
+    session.close();
+    setZeusMicrophoneActive(false);
+    setLiveState('closed');
+  }, []);
+
+  const pauseConversation = useCallback(() => {
+    conversationActiveRef.current = false;
+    stopRecognition();
+    closeLive();
+    onPauseListening?.();
+    setStatus('ready');
+  }, [stopRecognition, closeLive, onPauseListening]);
 
   useEffect(() => {
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -115,46 +132,43 @@ export function ForSureVoiceHud({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      conversationActiveRef.current = false;
-      onPauseListening?.();
+      pauseConversation();
       window.removeEventListener('keydown', handleKeyDown);
-      stopRecognition();
-      liveSessionRef.current?.close();liveSessionRef.current=null;setZeusMicrophoneActive(false);
       document.body.style.overflow = previousOverflow;
       previousFocus?.focus();
     };
-  }, [onClose, onPauseListening]);
+  }, [onClose, pauseConversation]);
 
   useEffect(() => {
-    if (!voiceAllowed) {
-      conversationActiveRef.current = false;
-      stopRecognition();
-      setStatus(current => current === 'listening' ? 'ready' : current);
-    }
-  }, [voiceAllowed]);
+    if (!voiceAllowed) pauseConversation();
+  }, [voiceAllowed, pauseConversation]);
 
   useEffect(()=>{
     const pause=()=>{
       if(document.visibilityState==='visible')return;
-      conversationActiveRef.current=false;stopRecognition();onPauseListening?.();setStatus('ready');
+      pauseConversation();
     };
     document.addEventListener('visibilitychange',pause);
     return()=>document.removeEventListener('visibilitychange',pause);
-  },[onPauseListening]);
+  },[pauseConversation]);
 
   useEffect(() => {
     if (processing) setStatus('processing');
     else if (status === 'processing' && !submittingRef.current) setStatus('ready');
   }, [processing, status]);
   useEffect(()=>{
-    if(!processing&&!speaking&&status==='ready'&&conversationActiveRef.current&&!submittingRef.current&&!recognitionRef.current)listenAgainRef.current();
-  },[processing,speaking,status]);
+    if (voiceAllowed && !activeError && !processing && !speaking && status === 'ready'
+      && conversationActiveRef.current && !liveSessionRef.current && !submittingRef.current
+      && !recognitionRef.current) listenAgainRef.current();
+  }, [voiceAllowed, activeError, processing, speaking, status]);
 
   const submit = async (rawCommand = command, source: 'voice' | 'text' = 'text') => {
     const text = rawCommand.trim();
     if (!text || processing || submittingRef.current || (source === 'voice' && !voiceAllowed)) return;
     submittingRef.current = true;
     stopRecognition();
+    closeLive();
+    setLiveReply('');
     setStatus('processing');
     setLocalError(null);
     try {
@@ -169,9 +183,10 @@ export function ForSureVoiceHud({
   };
 
   const startListening = () => {
-    if (processing || submittingRef.current || !voiceAllowed) return;
+    if (processing || submittingRef.current || liveSessionRef.current || !voiceAllowed) return;
     if (recognitionRef.current) { recognitionRef.current.finish(); return; }
     conversationActiveRef.current = true;
+    setLiveReply('');
     setLocalError(null);
 
     const Recognition = getSpeechRecognitionConstructor();
@@ -209,22 +224,43 @@ export function ForSureVoiceHud({
   };
   listenAgainRef.current=startListening;
 
-  const startLiveConversation=async()=>{
-    if(processing||liveSessionRef.current||!voiceAllowed)return;
-    conversationActiveRef.current=true;setLocalError(null);setLiveReply('');onPrepareListening?.();
-    const session=new ZeuxRealtimeSession({
-      onState:next=>{setLiveState(next);setZeusMicrophoneActive(next!=='closed'&&next!=='error');},
-      onUserText:text=>{if(text)setCommand(text);},
-      onAssistantText:text=>{if(text){setLiveReply(text);setLiveMood(inferZeusMood(text,mood));}},
-      onError:message=>{setLiveState('error');setLocalError(message);setZeusMicrophoneActive(false);},
+  const startLiveConversation = async () => {
+    if (processing || submittingRef.current || liveSessionRef.current || !voiceAllowed) return;
+    // Live owns the microphone for its whole session. Never rearm browser dictation in parallel.
+    conversationActiveRef.current = false;
+    stopRecognition();
+    setLocalError(null);
+    setLiveReply('');
+    setLiveMood(mood);
+    onPrepareListening?.();
+    const failLive = (message: string) => {
+      if (liveSessionRef.current !== session) return;
+      closeLive();
+      setLiveUnavailable(true);
+      setLocalError(message + ' Touchez à nouveau pour utiliser le mode vocal standard.');
+    };
+    const session = new ZeuxRealtimeSession({
+      onState: next => {
+        if (liveSessionRef.current !== session) return;
+        setLiveState(next);
+        setZeusMicrophoneActive(next !== 'closed' && next !== 'error');
+      },
+      onUserText: text => {
+        if (liveSessionRef.current === session && text) setCommand(text);
+      },
+      onAssistantText: text => {
+        if (liveSessionRef.current !== session || !text) return;
+        setLiveReply(text);
+        setLiveMood(previous => inferZeusMood(text, previous));
+      },
+      onError: failLive,
     });
-    liveSessionRef.current=session;
-    try{await session.connect();}
-    catch(error){session.close();liveSessionRef.current=null;setLiveUnavailable(true);setLocalError(error instanceof Error?`${error.message}. Touchez à nouveau pour utiliser le mode vocal standard.`:'Live indisponible. Touchez à nouveau pour le mode standard.');}
-  };
-
-  const pauseConversation=()=>{
-    conversationActiveRef.current=false;stopRecognition();liveSessionRef.current?.close();liveSessionRef.current=null;setLiveState('closed');setZeusMicrophoneActive(false);onPauseListening?.();setStatus('ready');
+    liveSessionRef.current = session;
+    try {
+      await session.connect();
+    } catch (error) {
+      failLive(error instanceof Error ? error.message : 'Live indisponible.');
+    }
   };
 
   const stateCopy: Record<VoiceHudStatus, { eyebrow: string; title: string; detail: string }> = {
@@ -257,14 +293,14 @@ export function ForSureVoiceHud({
   const realtimeSpeaking=liveState==='speaking';
   const realtimeListening=liveState==='listening';
   const avatarMood: ZeusMood = speaking||realtimeSpeaking
-    ? (liveReply ? liveMood : mood)
+    ? (realtimeSpeaking ? liveMood : mood)
     : processing || status === 'processing'
       ? 'thinking'
       : activeError || status === 'error'
         ? 'annoyed'
         : status === 'listening'||realtimeListening
           ? 'calm'
-          : liveReply ? liveMood : mood;
+          : mood;
 
   return (
     <section
@@ -314,8 +350,8 @@ export function ForSureVoiceHud({
         </div>
 
         <div aria-live="polite" className="mt-1 max-w-sm text-center">
-          <p className="font-mono text-[9px] uppercase tracking-[0.32em] text-cyan-200/65">{copy.eyebrow}</p>
-          <h2 className="mt-2 text-xl font-semibold tracking-tight text-white" id={titleId}>{speaking||realtimeSpeaking ? `${assistantName} vous répond en direct` : realtimeListening?`${assistantName} vous écoute en direct`:liveState==='connecting'?'Connexion au direct…':copy.title}</h2>
+          <p className="font-mono text-[9px] uppercase tracking-[0.32em] text-cyan-200/65">{speaking || realtimeSpeaking ? 'Lecture vocale' : copy.eyebrow}</p>
+          <h2 className="mt-2 text-xl font-semibold tracking-tight text-white" id={titleId}>{realtimeSpeaking ? `${assistantName} vous répond en direct` : speaking ? `${assistantName} vous répond` : realtimeListening?`${assistantName} vous écoute en direct`:liveState==='connecting'?'Connexion au direct…':copy.title}</h2>
           <p className="mt-1.5 text-xs leading-relaxed text-blue-100/60" id={descriptionId}>{copy.detail}</p>
         </div>
 
@@ -331,7 +367,7 @@ export function ForSureVoiceHud({
         </div>}
 
         <div className="mt-4 flex w-full max-w-sm flex-col gap-2">
-          {onReadActivity && <button type="button" disabled={processing} onClick={()=>{pauseConversation();void onReadActivity();}} className="min-h-10 rounded-full border border-blue-300/25 px-4 text-xs">Lire mon bilan : messages et notifications</button>}
+          {onReadActivity && <button type="button" disabled={processing} onClick={()=>{pauseConversation();setLiveReply('');setLocalError(null);void onReadActivity();}} className="min-h-10 rounded-full border border-blue-300/25 px-4 text-xs">Lire mon bilan : messages et notifications</button>}
           {(liveState!=='closed'||status==='listening'||processing||speaking) && <button type="button" onClick={pauseConversation} className="min-h-10 rounded-full border border-blue-300/25 px-4 text-xs">Mettre la conversation vocale en pause</button>}
           <button
             className="inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-blue-300/35 bg-blue-400/15 px-5 text-xs font-semibold text-blue-50 transition hover:border-blue-200/70 hover:bg-blue-300/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-300 disabled:cursor-wait disabled:opacity-55"

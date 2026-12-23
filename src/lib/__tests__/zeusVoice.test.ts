@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getPendingZeusAnnouncement,
   isZeusVoiceUnlockedForSession,
+  prepareBrowserVoiceInput,
   prepareSpokenAssistantReply,
   savePendingZeusAnnouncement,
   speakWithBrowserVoice,
@@ -25,8 +26,12 @@ class TestUtterance {
 describe('Zeus browser voice', () => {
   const speak = vi.fn();
   const cancel = vi.fn();
+  const frames: { open: boolean; intensity: number }[] = [];
+  const record = (event: Event) => frames.push((event as CustomEvent).detail);
 
   beforeEach(() => {
+    frames.length = 0;
+    window.addEventListener('zeux-lipsync', record);
     setZeusMicrophoneActive(false);
     sessionStorage.clear();
     speak.mockReset();
@@ -44,7 +49,12 @@ describe('Zeus browser voice', () => {
       value: TestUtterance,
     });
   });
-  afterEach(() => { setZeusMicrophoneActive(false); vi.useRealTimers(); });
+  afterEach(() => {
+    window.removeEventListener('zeux-lipsync', record);
+    setZeusMicrophoneActive(false);
+    prepareBrowserVoiceInput();
+    vi.useRealTimers();
+  });
 
   it('waits for the real speech end event before allowing the next turn', async () => {
     vi.useFakeTimers();
@@ -53,9 +63,22 @@ describe('Zeus browser voice', () => {
     await Promise.resolve();
     expect(done).not.toHaveBeenCalled();
     const utterance = speak.mock.calls[0][0] as SpeechSynthesisUtterance;
+    utterance.onstart?.({} as SpeechSynthesisEvent);
     utterance.onend?.({} as SpeechSynthesisEvent);
     await result;
     expect(done).toHaveBeenCalledWith(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['end', 'timeout'])('does not confirm a silent utterance without a start event (%s)', async mode => {
+    vi.useFakeTimers();
+    const result = speakAndWaitWithBrowserVoice('Allô ?');
+    const utterance = speak.mock.calls[0][0] as SpeechSynthesisUtterance;
+    if (mode === 'end') utterance.onend?.({} as SpeechSynthesisEvent);
+    else vi.advanceTimersByTime(10_000);
+    expect(await result).toBe(false);
+    utterance.onstart?.({} as SpeechSynthesisEvent);
+    expect(frames.some(frame => frame.open)).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -64,9 +87,82 @@ describe('Zeus browser voice', () => {
     const controller = new AbortController();
     const result = speakAndWaitWithBrowserVoice('Bonjour.', {}, controller.signal);
     const utterance = speak.mock.calls[0][0] as SpeechSynthesisUtterance;
+    utterance.onstart?.({} as SpeechSynthesisEvent);
     controller.abort();
+    expect(frames.at(-1)).toEqual({ open: false, intensity: 0 });
+    const frameCount = frames.length;
+    utterance.onboundary?.({ charIndex: 0 } as SpeechSynthesisEvent);
     utterance.onend?.({} as SpeechSynthesisEvent);
     expect(await result).toBe(false);
+    expect(frames).toHaveLength(frameCount);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('waits for audible start and holds silence between reported words', async () => {
+    vi.useFakeTimers();
+    const onStart = vi.fn();
+    const result = speakAndWaitWithBrowserVoice('Ah, oui !', { onStart });
+    const utterance = speak.mock.calls[0][0] as SpeechSynthesisUtterance;
+    vi.advanceTimersByTime(600);
+    expect(onStart).not.toHaveBeenCalled();
+    expect(frames).toHaveLength(0);
+    utterance.onstart?.({} as SpeechSynthesisEvent);
+    expect(onStart).toHaveBeenCalledTimes(1);
+    utterance.onboundary?.({ name: 'word', charIndex: 0 } as SpeechSynthesisEvent);
+    expect(frames.at(-1)?.open).toBe(true);
+    vi.advanceTimersByTime(300);
+    expect(frames.at(-1)?.open).toBe(false);
+    const count = frames.length;
+    vi.advanceTimersByTime(1_000);
+    expect(frames).toHaveLength(count);
+    utterance.onboundary?.({ name: 'word', charIndex: 4 } as SpeechSynthesisEvent);
+    expect(frames.at(-1)?.open).toBe(true);
+    utterance.onend?.({} as SpeechSynthesisEvent);
+    expect(await result).toBe(true);
+    expect(frames.at(-1)?.open).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('paces a voice without word events using rate and punctuation and freezes on pause', async () => {
+    vi.useFakeTimers();
+    const result = speakAndWaitWithBrowserVoice('Ah. Oui !', { rate: 2 });
+    const utterance = speak.mock.calls[0][0] as SpeechSynthesisUtterance;
+    utterance.onstart?.({} as SpeechSynthesisEvent);
+    utterance.onboundary?.({ name: 'sentence', charIndex: 0 } as SpeechSynthesisEvent);
+    utterance.onpause?.({} as SpeechSynthesisEvent);
+    const count = frames.length;
+    vi.advanceTimersByTime(1_000);
+    expect(frames).toHaveLength(count);
+    expect(frames.at(-1)?.open).toBe(false);
+    utterance.onresume?.({} as SpeechSynthesisEvent);
+    expect(frames.at(-1)?.open).toBe(true);
+    vi.advanceTimersByTime(200);
+    expect(frames.at(-1)?.open).toBe(false);
+    vi.advanceTimersByTime(70);
+    expect(frames.at(-1)?.open).toBe(true);
+    utterance.onerror?.({} as SpeechSynthesisErrorEvent);
+    expect(await result).toBe(false);
+    expect(frames.at(-1)?.open).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retires old speech before a new reply and ignores late callbacks from the old engine', async () => {
+    vi.useFakeTimers();
+    const old = speakAndWaitWithBrowserVoice('Ancienne réponse.');
+    const previous = speak.mock.calls[0][0] as SpeechSynthesisUtterance;
+    previous.onstart?.({} as SpeechSynthesisEvent);
+    const current = speakAndWaitWithBrowserVoice('Nouvelle réponse.');
+    expect(await old).toBe(false);
+    const next = speak.mock.calls[1][0] as SpeechSynthesisUtterance;
+    next.onstart?.({} as SpeechSynthesisEvent);
+    const count = frames.length;
+    previous.onend?.({} as SpeechSynthesisEvent);
+    previous.onstart?.({} as SpeechSynthesisEvent);
+    expect(frames).toHaveLength(count);
+    expect(frames.at(-1)?.open).toBe(true);
+    prepareBrowserVoiceInput();
+    expect(await current).toBe(false);
+    expect(frames.at(-1)?.open).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
   });
 

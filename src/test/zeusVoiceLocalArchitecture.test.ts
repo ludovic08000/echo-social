@@ -14,7 +14,7 @@ describe('local Zeus voice architecture', () => {
   });
 
   it('keeps the microphone gesture-driven while sending a completed voice turn to Zeus', () => {
-    expect(hud).toContain('onClick={voiceAllowed ? startListening : onUpgrade}');
+    expect(hud).toMatch(/onClick=\{voiceAllowed \?.*startListening.*startLiveConversation\(\).*: onUpgrade\}/);
     expect(hud).toContain('onSubmitCommand(text, source)');
     expect(hud).toContain("void submit(transcript, 'voice')");
     expect(hud).toContain('Confirmation requise');
@@ -22,7 +22,7 @@ describe('local Zeus voice architecture', () => {
   });
 
   it('routes a voice command through the existing Zeus action confirmation path', () => {
-    expect(companion).toContain("sendMessage(command, { fromVoice: source === 'voice' })");
+    expect(companion).toContain('sendMessage(command, { fromVoice: voiceAllowed })');
     expect(companion).toContain('onSubmitCommand={submitVoiceCommand}');
     expect(companion).toContain('confirmez toute action à l’écran');
   });

@@ -1,7 +1,10 @@
+import { createBrowserLipSync } from '@/lib/voice/browserLipSync';
+
 const VOICE_UNLOCKED_SESSION_KEY = 'forsure:zeus-voice-unlocked:v1';
 const PENDING_ANNOUNCEMENT_SESSION_KEY = 'forsure:zeus-voice-pending-announcement:v1';
 const MAX_SPOKEN_REPLY_LENGTH = 1_100;
 let microphoneActive=false;
+let stopCurrentSpeech: (() => void) | undefined;
 export function setZeusMicrophoneActive(active:boolean):void { microphoneActive=active; }
 
 export interface BrowserVoiceOptions {
@@ -9,6 +12,7 @@ export interface BrowserVoiceOptions {
   rate?: number;
   volume?: number;
   pitch?: number;
+  onStart?: () => void;
   onEnd?: () => void;
   onError?: () => void;
   onBoundary?: (charIndex:number) => void;
@@ -38,6 +42,7 @@ export function prepareBrowserVoiceInput(): void {
   if (!isBrowserVoiceSupported()) return;
   try {
     const synth = window.speechSynthesis;
+    stopCurrentSpeech?.();
     synth.cancel();
     // WebKit requires speak() inside the real tap to allow the later reply.
     // Prime with no audible text, then cancel before opening the microphone.
@@ -112,21 +117,18 @@ export function prepareSpokenAssistantReply(content: string, fallback: string): 
   return `${bounded} La suite est affichée à l’écran.`;
 }
 
-export function speakWithBrowserVoice(text: string, options: BrowserVoiceOptions = {}): boolean {
+export function speakWithBrowserVoice(text: string, options: BrowserVoiceOptions = {}, signal?: AbortSignal): boolean {
   const phrase = text.trim();
-  if (!phrase || microphoneActive || !isBrowserVoiceSupported()) return false;
+  if (!phrase || signal?.aborted || microphoneActive || !isBrowserVoiceSupported()) return false;
 
   try {
     const synth = window.speechSynthesis;
+    // Some voices never emit end/error after cancel(). Retire the old callbacks
+    // and close their mouth before submitting another utterance.
+    stopCurrentSpeech?.();
     synth.cancel();
 
     const utterance = new SpeechSynthesisUtterance(phrase);
-    let fallbackTimer:ReturnType<typeof setInterval>|undefined;
-    const stopMouth=()=>{if(fallbackTimer)clearInterval(fallbackTimer);emitLipSync(false,0);};
-    utterance.onstart=()=>{emitLipSync(true,.55);fallbackTimer=setInterval(()=>emitLipSync(Math.random()>.34,.35+Math.random()*.65),115);};
-    utterance.onboundary=(event)=>{emitLipSync(true,.75);options.onBoundary?.(event.charIndex);};
-    utterance.onend = () => {stopMouth();options.onEnd?.();};
-    utterance.onerror = () => {stopMouth();options.onError?.();};
     const lang = options.lang || 'fr-FR';
     utterance.lang = lang;
     utterance.rate = options.rate ?? 1;
@@ -139,7 +141,52 @@ export function speakWithBrowserVoice(text: string, options: BrowserVoiceOptions
       || voices.find((voice) => voice.lang.startsWith(langPrefix));
     if (selectedVoice) utterance.voice = selectedVoice;
 
-    synth.speak(utterance);
+    const mouth = createBrowserLipSync(phrase, utterance.rate, emitLipSync);
+    let started = false;
+    let finished = false;
+    const finish = (played: boolean) => {
+      if (finished) return;
+      finished = true;
+      stopCurrentSpeech = undefined;
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', cancel);
+      mouth.stop();
+      if (played) options.onEnd?.();
+      else options.onError?.();
+    };
+    const cancel = () => {
+      if (finished) return;
+      finish(false);
+      try { synth.cancel(); } catch { /* Already closed. */ }
+    };
+    // A blocked engine can accept speak() without ever starting playback.
+    let timeout = setTimeout(cancel, 10_000);
+    stopCurrentSpeech = () => finish(false);
+    signal?.addEventListener('abort', cancel, { once: true });
+
+    utterance.onstart = () => {
+      if (finished || started) return;
+      started = true;
+      clearTimeout(timeout);
+      timeout = setTimeout(cancel, 120_000);
+      options.onStart?.();
+      if (!finished) mouth.start();
+    };
+    utterance.onboundary = event => {
+      if (finished || !started) return;
+      mouth.boundary(event);
+      options.onBoundary?.(event.charIndex);
+    };
+    utterance.onpause = () => { if (started && !finished) mouth.pause(); };
+    utterance.onresume = () => { if (started && !finished) mouth.resume(); };
+    utterance.onend = () => finish(started);
+    utterance.onerror = () => finish(false);
+    try {
+      synth.speak(utterance);
+    } catch {
+      finish(false);
+      return false;
+    }
     return true;
   } catch {
     return false;
@@ -147,15 +194,12 @@ export function speakWithBrowserVoice(text: string, options: BrowserVoiceOptions
 }
 
 export function speakAndWaitWithBrowserVoice(text: string, options: BrowserVoiceOptions = {}, signal?: AbortSignal): Promise<boolean> {
-  if(signal?.aborted) return Promise.resolve(false);
-  return new Promise(resolve=>{
-    let settled=false;
-    const finish=(played:boolean)=>{
-      if(settled)return;settled=true;clearTimeout(timeout);signal?.removeEventListener('abort',cancel);resolve(played);
-    };
-    const cancel=()=>{try{window.speechSynthesis?.cancel();}catch{/* Already closed. */}finish(false);};
-    const timeout=setTimeout(cancel,120_000);
-    signal?.addEventListener('abort',cancel,{once:true});
-    if(!speakWithBrowserVoice(text,{...options,onEnd:()=>finish(true),onError:()=>finish(false)}))finish(false);
+  return new Promise(resolve => {
+    const queued = speakWithBrowserVoice(text, {
+      ...options,
+      onEnd: () => resolve(true),
+      onError: () => resolve(false),
+    }, signal);
+    if (!queued) resolve(false);
   });
 }
