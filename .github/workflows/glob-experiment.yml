@@ -13,7 +13,13 @@ jobs:
         with:
           node-version: '22'
       - run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - name: Apply compatible security fixes
+        run: npm audit fix --package-lock-only --ignore-scripts || test "$?" -eq 1
       - run: npm ci
+      - name: Reject vulnerable cross-spawn versions
+        run: |
+          node -e 'const p=require("./package-lock.json").packages; const entries=Object.entries(p).filter(([k])=>k.endsWith("node_modules/cross-spawn")); console.log(entries.map(([k,v])=>[k,v.version])); if(entries.some(([,v])=>/^7\\.0\\.0$|^7\\.1\\.0$/.test(v.version)))process.exit(1)'
+
       - name: Verify every installed Glob version
         run: |
           node -e 'const p=require("./package-lock.json").packages; const g=Object.entries(p).filter(([k])=>k.endsWith("node_modules/glob")); console.log(g.map(([k,v])=>[k,v.version])); if(!g.length||g.some(([,v])=>v.version!=="14.0.9"))process.exit(1)'
