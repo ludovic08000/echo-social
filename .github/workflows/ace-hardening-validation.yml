@@ -1,0 +1,21 @@
+name: ACE hardening validation
+on:
+  push:
+    branches: [fix/ace-continuity-hardening]
+permissions:
+  contents: read
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx vitest run src/lib/crypto/__tests__/webAegisEnclave.test.ts
+      - run: npx tsc --noEmit
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --include=dev --audit-level=low
