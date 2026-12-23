@@ -10,7 +10,7 @@ it('locks all four native Capacitor packages to the same patched version',()=>{
   }
 });
 it('preserves the previously validated PDF/router/tar/lodash versions during compatible updates',()=>{
-  const patched:Record<string,string>={'@modelcontextprotocol/sdk':'1.32.1','pdfjs-dist':'6.4.299','react-router':'7.18.8','react-router-dom':'7.18.8',tar:'8.0.2',plist:'5.0.1',uuid:'11.1.1','postcss-selector-parser':'6.1.6',lodash:'4.18.1'};
+  const patched:Record<string,string>={'@modelcontextprotocol/sdk':'1.32.1','pdfjs-dist':'6.4.299','react-router':'7.18.8','react-router-dom':'7.18.8',tar:'8.0.2',plist:'5.0.1','postcss-selector-parser':'6.1.6',lodash:'4.18.1'};
   for(const [name,version] of Object.entries(patched)){
     const entries=Object.entries(lock.packages).filter(([path])=>path==='node_modules/'+name||path.endsWith('/node_modules/'+name));
     expect(entries.length).toBeGreaterThan(0);
@@ -44,4 +44,10 @@ it('contains the native proxy navigation guards from the fixed vendor packages',
   expect(bridge).toMatch(/func isInternalProxyPath\(_ path: String\) -> Bool\s*\{\s*return path\.starts\(with: fileStartIdentifier\) \|\| path\.starts\(with: httpInterceptorStartIdentifier\)\s*\}/);
   expect(ios).toMatch(/if CapacitorBridge\.isInternalProxyPath\(navURL\.path\)\s*\{\s*decisionHandler\(\.cancel\)\s*return\s*\}/);
   expect(ios.indexOf('if CapacitorBridge.isInternalProxyPath(navURL.path)')).toBeLessThan(ios.indexOf('for pluginObject in bridge.plugins'));
+});
+
+it('prevents vulnerable uuid from returning through transitive dependencies',()=>{
+  expect(manifest.overrides.uuid).toBe('11.1.1');
+  const entries=Object.entries(lock.packages).filter(([path])=>path==='node_modules/uuid'||path.endsWith('/node_modules/uuid'));
+  for(const [,entry] of entries)expect((entry as {version:string}).version).toBe('11.1.1');
 });
