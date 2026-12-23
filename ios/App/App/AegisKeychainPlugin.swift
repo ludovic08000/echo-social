@@ -133,6 +133,7 @@ public class AegisKeychainPlugin: CAPPlugin, CAPBridgedPlugin {
             kSecClass: kSecClassKey,
             kSecAttrApplicationTag: anchorTag,
             kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrTokenID: kSecAttrTokenIDSecureEnclave,
             kSecReturnRef: kCFBooleanTrue as Any,
             kSecMatchLimit: kSecMatchLimitOne
         ]
@@ -244,7 +245,8 @@ public class AegisKeychainPlugin: CAPPlugin, CAPBridgedPlugin {
             account: account,
             value: value
         )
-        let plaintext = try JSONEncoder().encode(payload)
+        var plaintext = try JSONEncoder().encode(payload)
+        defer { plaintext.resetBytes(in: 0..<plaintext.count) }
         let algorithm = SecKeyAlgorithm.eciesEncryptionCofactorX963SHA256AESGCM
         guard SecKeyIsAlgorithmSupported(publicKey, .encrypt, algorithm) else {
             throw ACEError.code("E2EE_ENCLAVE_ALGORITHM_UNAVAILABLE")
@@ -307,7 +309,7 @@ public class AegisKeychainPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         var decryptionError: Unmanaged<CFError>?
-        guard let plaintext = SecKeyCreateDecryptedData(
+        guard var plaintext = SecKeyCreateDecryptedData(
             anchor,
             algorithm,
             ciphertext as CFData,
@@ -316,6 +318,7 @@ public class AegisKeychainPlugin: CAPPlugin, CAPBridgedPlugin {
             throw ACEError.code("E2EE_ENCLAVE_UNSEAL_FAILED")
         }
 
+        defer { plaintext.resetBytes(in: 0..<plaintext.count) }
         let payload: SealedPayload
         do {
             payload = try JSONDecoder().decode(SealedPayload.self, from: plaintext)
