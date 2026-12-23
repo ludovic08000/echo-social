@@ -1,0 +1,54 @@
+name: Deep cryptographic validation
+on:
+  push:
+    branches: [experiment/glob-14]
+    paths: [.github/workflows/crypto-deep-validation.yml]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [debug, release]
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-07-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install nightly-2026-07-15 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - working-directory: native/aegis-crypto
+        run: |
+          if [ "${{ matrix.profile }}" = release ]; then cargo test --locked --release; else cargo test --locked; fi
+  application:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [crypto, messaging]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm exec vitest run -- src/lib/${{ matrix.suite }} --reporter=default
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run test:libsignal-wasm
+      - run: npm run build
