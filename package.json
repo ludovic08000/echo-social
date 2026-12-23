@@ -30,14 +30,14 @@
     "security:audit": "npm audit --include=dev --audit-level=high"
   },
   "dependencies": {
-    "@capacitor-community/contacts": "^7.1.0",
+    "@capacitor-community/contacts": "8.0.0",
     "@capacitor/android": "8.7.1",
-    "@capacitor/app": "^7.0.0",
+    "@capacitor/app": "8.1.1",
     "@capacitor/cli": "8.7.1",
     "@capacitor/core": "8.7.1",
     "@capacitor/ios": "8.7.1",
-    "@capacitor/preferences": "^7.0.0",
-    "@capacitor/share": "^8.0.1",
+    "@capacitor/preferences": "8.0.1",
+    "@capacitor/share": "8.0.1",
     "@ffmpeg/ffmpeg": "^0.12.15",
     "@ffmpeg/util": "^0.12.2",
     "@hookform/resolvers": "^3.10.0",
