@@ -1,0 +1,38 @@
+name: Glob 14 compatibility experiment
+on:
+  push:
+    branches: [experiment/glob-14]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - run: npm ci
+      - name: Verify every installed Glob version
+        run: |
+          node -e 'const p=require("./package-lock.json").packages; const g=Object.entries(p).filter(([k])=>k.endsWith("node_modules/glob")); console.log(g.map(([k,v])=>[k,v.version])); if(!g.length||g.some(([,v])=>v.version!=="14.0.9"))process.exit(1)'
+      - name: Exercise dependency consumers
+        run: |
+          node --input-type=module -e 'import {glob} from "glob"; import {rimraf} from "rimraf"; import {transform} from "sucrase"; import {getManifest} from "workbox-build"; import {mkdtemp,writeFile} from "node:fs/promises"; import {tmpdir} from "node:os"; import {join} from "node:path"; const d=await mkdtemp(join(tmpdir(),"glob-test-")); try {await writeFile(join(d,"a.js"),"const a=1"); if(!(await glob("*.js",{cwd:d})).includes("a.js"))throw Error("glob"); transform("const a: number=1",{transforms:["typescript"]}); const m=await getManifest({globDirectory:d,globPatterns:["*.js"]}); if(!m.manifestEntries.length)throw Error("workbox");} finally {await rimraf(d)}'
+      - name: Collect audit
+        if: always()
+        run: npm audit --include=dev --json > npm-audit-after.json || test "$?" -eq 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glob-experiment-evidence
+          path: |
+            package-lock.json
+            npm-audit-after.json
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+        if: success() || failure()
+      - run: npm audit --include=dev --audit-level=low
+        if: success() || failure()
