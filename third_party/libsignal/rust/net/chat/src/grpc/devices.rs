@@ -6,12 +6,14 @@
 use std::convert::Infallible;
 
 use libsignal_core::{DeviceId, LogSafeDisplay};
+use libsignal_net_grpc::proto::chat::common::DeviceCapability as GrpcDeviceCapability;
 use libsignal_net_grpc::proto::chat::device::devices_client::DevicesClient;
 use libsignal_net_grpc::proto::chat::device::get_devices_response::LinkedDevice as GrpcLinkedDevice;
 use libsignal_net_grpc::proto::chat::device::{
-    ClearPushTokenRequest, ClearPushTokenResponse, GetDevicesRequest, RemoveDeviceRequest,
-    RemoveDeviceResponse, SetDeviceNameRequest, SetPushTokenRequest, SetPushTokenResponse,
-    set_device_name_response, set_push_token_request,
+    ChangeDevicePasswordRequest, ChangeDevicePasswordResponse, ClearPushTokenRequest,
+    ClearPushTokenResponse, GetDevicesRequest, RemoveDeviceRequest, RemoveDeviceResponse,
+    SetCapabilitiesRequest, SetCapabilitiesResponse, SetDeviceNameRequest, SetPushTokenRequest,
+    SetPushTokenResponse, set_device_name_response, set_push_token_request,
 };
 use libsignal_protocol::Timestamp;
 
@@ -65,12 +67,82 @@ impl std::fmt::Display for Redact<ClearPushTokenRequest> {
     }
 }
 
+impl std::fmt::Display for Redact<ChangeDevicePasswordRequest> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(ChangeDevicePasswordRequest { new_password: _ }) = self;
+        f.debug_struct("ChangeDevicePasswordRequest").finish()
+    }
+}
+
 impl std::fmt::Display for Redact<RemoveDeviceRequest> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self(RemoveDeviceRequest { id }) = self;
         f.debug_struct("RemoveDeviceRequest")
             .field("id", id)
             .finish()
+    }
+}
+
+impl std::fmt::Display for Redact<SetCapabilitiesRequest> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(SetCapabilitiesRequest { capabilities }) = self;
+        // Capabilities are the same for every install of a given app version,
+        // so they are not user-identifying and safe to log.
+        f.debug_struct("SetCapabilitiesRequest")
+            .field("capabilities", capabilities)
+            .finish()
+    }
+}
+
+/// A feature that a device may declare support for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeviceCapability {
+    Storage,
+    Transfer,
+    AttachmentBackfill,
+    SparsePostQuantumRatchet,
+    UsernameChangeSyncMessage,
+    OptionalPhoneNumber,
+    ReplyPrivately,
+    ContactDelete,
+    AdminRemoveAndDelete,
+}
+
+impl From<DeviceCapability> for GrpcDeviceCapability {
+    fn from(value: DeviceCapability) -> Self {
+        match value {
+            DeviceCapability::Storage => Self::Storage,
+            DeviceCapability::Transfer => Self::Transfer,
+            DeviceCapability::AttachmentBackfill => Self::AttachmentBackfill,
+            DeviceCapability::SparsePostQuantumRatchet => Self::SparsePostQuantumRatchet,
+            DeviceCapability::UsernameChangeSyncMessage => Self::UsernameChangeSyncMessage,
+            DeviceCapability::OptionalPhoneNumber => Self::OptionalPhoneNumber,
+            DeviceCapability::ReplyPrivately => Self::ReplyPrivately,
+            DeviceCapability::ContactDelete => Self::ContactDelete,
+            DeviceCapability::AdminRemoveAndDelete => Self::AdminRemoveAndDelete,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct UnspecifiedCapability;
+
+impl TryFrom<GrpcDeviceCapability> for DeviceCapability {
+    type Error = UnspecifiedCapability;
+
+    fn try_from(value: GrpcDeviceCapability) -> Result<Self, Self::Error> {
+        match value {
+            GrpcDeviceCapability::Unspecified => Err(UnspecifiedCapability),
+            GrpcDeviceCapability::Storage => Ok(Self::Storage),
+            GrpcDeviceCapability::Transfer => Ok(Self::Transfer),
+            GrpcDeviceCapability::AttachmentBackfill => Ok(Self::AttachmentBackfill),
+            GrpcDeviceCapability::SparsePostQuantumRatchet => Ok(Self::SparsePostQuantumRatchet),
+            GrpcDeviceCapability::UsernameChangeSyncMessage => Ok(Self::UsernameChangeSyncMessage),
+            GrpcDeviceCapability::OptionalPhoneNumber => Ok(Self::OptionalPhoneNumber),
+            GrpcDeviceCapability::ReplyPrivately => Ok(Self::ReplyPrivately),
+            GrpcDeviceCapability::ContactDelete => Ok(Self::ContactDelete),
+            GrpcDeviceCapability::AdminRemoveAndDelete => Ok(Self::AdminRemoveAndDelete),
+        }
     }
 }
 
@@ -106,7 +178,7 @@ impl<T: GrpcServiceProvider> Auth<T> {
             id: id.into(),
         };
         let desc = Redact(&request).to_string();
-        match log_and_send("auth", &desc, || client.set_device_name(request))
+        match log_and_send(Self::LOG_TAG, &desc, || client.set_device_name(request))
             .await?
             .into_inner()
             .response
@@ -135,9 +207,36 @@ impl<T: GrpcServiceProvider> Auth<T> {
         let mut client = DevicesClient::new(self.0.service());
         let request = RemoveDeviceRequest { id: id.into() };
         let desc = Redact(&request).to_string();
-        let RemoveDeviceResponse {} = log_and_send("auth", &desc, || client.remove_device(request))
-            .await?
-            .into_inner();
+        let RemoveDeviceResponse {} =
+            log_and_send(Self::LOG_TAG, &desc, || client.remove_device(request))
+                .await?
+                .into_inner();
+        Ok(())
+    }
+
+    /// Change the password of the current device.
+    ///
+    /// Changing the password invalidates the connection. This may result in
+    /// this call returning a transport error even when the password change has
+    /// taken effect, similar to [`Auth::delete_account`].
+    ///
+    /// If this call returns a transport error, keep both passwords and try to
+    /// reconnect with the new password. A successful connection confirms the
+    /// password change.
+    ///
+    /// `new_password` must be between 32 and 255 characters long.
+    pub async fn change_device_password(
+        &self,
+        new_password: String,
+    ) -> Result<(), RequestError<Infallible>> {
+        let mut client = DevicesClient::new(self.0.service());
+        let request = ChangeDevicePasswordRequest { new_password };
+        let desc = Redact(&request).to_string();
+        let ChangeDevicePasswordResponse {} = log_and_send(Self::LOG_TAG, &desc, || {
+            client.change_device_password(request)
+        })
+        .await?
+        .into_inner();
         Ok(())
     }
 
@@ -146,7 +245,7 @@ impl<T: GrpcServiceProvider> Auth<T> {
         let mut client = DevicesClient::new(self.0.service());
         let request = GetDevicesRequest {};
         let desc = Redact(&request).to_string();
-        log_and_send("auth", &desc, || client.get_devices(request))
+        log_and_send(Self::LOG_TAG, &desc, || client.get_devices(request))
             .await?
             .into_inner()
             .devices
@@ -225,7 +324,38 @@ impl<T: GrpcServiceProvider> Auth<T> {
         };
         let desc = Redact(&request).to_string();
         let SetPushTokenResponse {} =
-            log_and_send("auth", &desc, || client.set_push_token(request))
+            log_and_send(Self::LOG_TAG, &desc, || client.set_push_token(request))
+                .await?
+                .into_inner();
+        Ok(())
+    }
+
+    /// Declares that the current device supports the specified features.
+    ///
+    /// The provided capabilities replace the device's previously declared
+    /// capabilities; a capability not listed is cleared. Duplicates are
+    /// permitted and have no additional effect.
+    ///
+    /// `capabilities` contains the [`DeviceCapability`] values supported by the
+    /// current device.
+    pub async fn set_capabilities(
+        &self,
+        capabilities: &[DeviceCapability],
+    ) -> Result<(), RequestError<Infallible>> {
+        let mut capabilities: Vec<i32> = capabilities
+            .iter()
+            .map(|&capability| GrpcDeviceCapability::from(capability).into())
+            .collect();
+        // The server treats the capabilities as a set. Sort and dedupe so the
+        // request encoding is deterministic no matter what order the caller's
+        // set iterates in.
+        capabilities.sort_unstable();
+        capabilities.dedup();
+        let mut client = DevicesClient::new(self.0.service());
+        let request = SetCapabilitiesRequest { capabilities };
+        let desc = Redact(&request).to_string();
+        let SetCapabilitiesResponse {} =
+            log_and_send(Self::LOG_TAG, &desc, || client.set_capabilities(request))
                 .await?
                 .into_inner();
         Ok(())
@@ -240,7 +370,7 @@ impl<T: GrpcServiceProvider> Auth<T> {
         let request = ClearPushTokenRequest {};
         let desc = Redact(&request).to_string();
         let ClearPushTokenResponse {} =
-            log_and_send("auth", &desc, || client.clear_push_token(request))
+            log_and_send(Self::LOG_TAG, &desc, || client.clear_push_token(request))
                 .await?
                 .into_inner();
         Ok(())
@@ -398,6 +528,22 @@ pub mod test_cases {
         }]
     }
 
+    pub fn change_device_password_test_cases()
+    -> Vec<GrpcTestCase<String, ChangeDevicePasswordRequest, ChangeDevicePasswordResponse, ()>>
+    {
+        let method = "/org.signal.chat.device.Devices/ChangeDevicePassword";
+        vec![GrpcTestCase {
+            name: "success".to_string(),
+            method: method.to_string(),
+            request: "p".repeat(32),
+            request_grpc: ChangeDevicePasswordRequest {
+                new_password: "p".repeat(32),
+            },
+            response_grpc: ChangeDevicePasswordResponse {},
+            response: (),
+        }]
+    }
+
     pub struct RemoveDeviceArgs {
         pub id: u8,
     }
@@ -428,6 +574,68 @@ pub mod test_cases {
                 request_grpc: RemoveDeviceRequest { id: 100 },
                 response_grpc: RemoveDeviceResponse {},
                 response: RemoveDeviceOut::Success,
+            },
+        ]
+    }
+
+    pub struct SetCapabilitiesArgs {
+        pub capabilities: Vec<DeviceCapability>,
+    }
+    pub fn set_capabilities_test_cases()
+    -> Vec<GrpcTestCase<SetCapabilitiesArgs, SetCapabilitiesRequest, SetCapabilitiesResponse, ()>>
+    {
+        let method = "/org.signal.chat.device.Devices/SetCapabilities";
+        vec![
+            // The requests are expected to arrive sorted and deduped no matter
+            // what order the caller's set iterates in.
+            GrpcTestCase {
+                name: "all capabilities, in any order".to_string(),
+                method: method.to_string(),
+                request: SetCapabilitiesArgs {
+                    capabilities: vec![
+                        DeviceCapability::OptionalPhoneNumber,
+                        DeviceCapability::UsernameChangeSyncMessage,
+                        DeviceCapability::Storage,
+                        DeviceCapability::SparsePostQuantumRatchet,
+                        DeviceCapability::Transfer,
+                        DeviceCapability::AttachmentBackfill,
+                        DeviceCapability::AdminRemoveAndDelete,
+                        DeviceCapability::ReplyPrivately,
+                        DeviceCapability::ContactDelete,
+                    ],
+                },
+                request_grpc: SetCapabilitiesRequest {
+                    capabilities: vec![1, 2, 6, 7, 9, 10, 11, 12, 13],
+                },
+                response_grpc: SetCapabilitiesResponse {},
+                response: (),
+            },
+            GrpcTestCase {
+                name: "duplicates are removed".to_string(),
+                method: method.to_string(),
+                request: SetCapabilitiesArgs {
+                    capabilities: vec![
+                        DeviceCapability::SparsePostQuantumRatchet,
+                        DeviceCapability::SparsePostQuantumRatchet,
+                    ],
+                },
+                request_grpc: SetCapabilitiesRequest {
+                    capabilities: vec![7],
+                },
+                response_grpc: SetCapabilitiesResponse {},
+                response: (),
+            },
+            GrpcTestCase {
+                name: "no capabilities".to_string(),
+                method: method.to_string(),
+                request: SetCapabilitiesArgs {
+                    capabilities: vec![],
+                },
+                request_grpc: SetCapabilitiesRequest {
+                    capabilities: vec![],
+                },
+                response_grpc: SetCapabilitiesResponse {},
+                response: (),
             },
         ]
     }
@@ -539,6 +747,18 @@ mod test {
     }
 
     #[test]
+    fn test_change_device_password() {
+        use test_cases::*;
+        run_tests(
+            change_device_password_test_cases(),
+            |chat: Auth<_>, new_password: String| async move {
+                chat.change_device_password(new_password).await
+            },
+            |(), result| assert_matches!(result, Ok(())),
+        );
+    }
+
+    #[test]
     fn test_remove_device() {
         use test_cases::*;
         run_tests(
@@ -550,6 +770,51 @@ mod test {
             |resp, result| match resp {
                 RemoveDeviceOut::Success => assert_matches!(result, Ok(())),
             },
+        );
+    }
+
+    #[test]
+    fn every_grpc_capability_is_accounted_for() {
+        use strum::IntoEnumIterator as _;
+
+        for grpc in GrpcDeviceCapability::iter() {
+            let public = match grpc {
+                GrpcDeviceCapability::Unspecified => None,
+                GrpcDeviceCapability::Storage => Some(DeviceCapability::Storage),
+                GrpcDeviceCapability::Transfer => Some(DeviceCapability::Transfer),
+                GrpcDeviceCapability::AttachmentBackfill => {
+                    Some(DeviceCapability::AttachmentBackfill)
+                }
+                GrpcDeviceCapability::SparsePostQuantumRatchet => {
+                    Some(DeviceCapability::SparsePostQuantumRatchet)
+                }
+                GrpcDeviceCapability::UsernameChangeSyncMessage => {
+                    Some(DeviceCapability::UsernameChangeSyncMessage)
+                }
+                GrpcDeviceCapability::OptionalPhoneNumber => {
+                    Some(DeviceCapability::OptionalPhoneNumber)
+                }
+                GrpcDeviceCapability::ReplyPrivately => Some(DeviceCapability::ReplyPrivately),
+                GrpcDeviceCapability::ContactDelete => Some(DeviceCapability::ContactDelete),
+                GrpcDeviceCapability::AdminRemoveAndDelete => {
+                    Some(DeviceCapability::AdminRemoveAndDelete)
+                }
+            };
+            if let Some(public) = public {
+                assert_eq!(GrpcDeviceCapability::from(public), grpc);
+            }
+        }
+    }
+
+    #[test]
+    fn test_set_capabilities() {
+        use test_cases::*;
+        run_tests(
+            set_capabilities_test_cases(),
+            |chat: Auth<_>, SetCapabilitiesArgs { capabilities }| async move {
+                chat.set_capabilities(&capabilities).await
+            },
+            |(), result| assert_matches!(result, Ok(())),
         );
     }
 

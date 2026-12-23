@@ -9,11 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use libsignal_core::LogSafeDisplay as _;
+use libsignal_net::certs::{ExpireEd25519Root, ExpireRsaRoot};
 use libsignal_net::connect_state::{
     ConnectState, ConnectionResources, DefaultConnectorFactory, PreconnectingFactory,
     SUGGESTED_CONNECT_CONFIG, SUGGESTED_TLS_PRECONNECT_LIFETIME,
 };
-use libsignal_net::enclave::{EnclaveEndpoint, EnclaveKind};
+use libsignal_net::enclave::AnyEnclaveEndpoint;
 use libsignal_net::env::{Env, StaticIpOrder, UserAgent};
 use libsignal_net::infra::dns::DnsResolver;
 use libsignal_net::infra::route::{
@@ -27,7 +28,7 @@ use libsignal_net::infra::{
 use rand::TryRngCore as _;
 
 pub use self::remote_config::BuildVariant;
-use self::remote_config::RemoteConfig;
+use self::remote_config::{RemoteConfig, RemoteConfigKey};
 use crate::*;
 
 pub mod cdsi;
@@ -265,6 +266,41 @@ impl ConnectionManager {
             .collect()
     }
 
+    fn offer_compression_for_key_transparency(&self) -> bool {
+        self.remote_config
+            .lock()
+            .expect("not poisoned")
+            .is_enabled(RemoteConfigKey::OfferCompressionForKeyTransparency)
+    }
+
+    fn expire_ed25519_root_for_chat(&self) -> ExpireEd25519Root {
+        self.remote_config
+            .lock()
+            .expect("not poisoned")
+            .expire_ed25519_root_for_chat()
+    }
+
+    fn expire_ed25519_root_for_non_chat(&self) -> ExpireEd25519Root {
+        self.remote_config
+            .lock()
+            .expect("not poisoned")
+            .expire_ed25519_root_for_non_chat()
+    }
+
+    fn expire_rsa_root_for_chat(&self) -> ExpireRsaRoot {
+        self.remote_config
+            .lock()
+            .expect("not poisoned")
+            .expire_rsa_root_for_chat()
+    }
+
+    fn expire_rsa_root_for_non_chat(&self) -> ExpireRsaRoot {
+        self.remote_config
+            .lock()
+            .expect("not poisoned")
+            .expire_rsa_root_for_non_chat()
+    }
+
     const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_secs(1);
 
     pub fn on_network_change(&self, now: Instant) {
@@ -292,7 +328,7 @@ impl ConnectionManager {
 
     pub fn enclave_connection_resources(
         &self,
-        enclave: &EnclaveEndpoint<impl EnclaveKind>,
+        enclave: &dyn AnyEnclaveEndpoint,
     ) -> Result<
         (
             EnclaveConnectionResources<'_>,
@@ -311,13 +347,15 @@ impl ConnectionManager {
             .enclave_websocket_provider_with_options(
                 enable_domain_fronting,
                 enforce_minimum_tls,
+                self.expire_ed25519_root_for_non_chat(),
+                self.expire_rsa_root_for_non_chat(),
                 OverrideNagleAlgorithm::OverrideToOff,
             )
             .map_routes(|mut route| {
                 route.fragment.headers.extend([self.user_agent.as_header()]);
                 route
             });
-        let confirmation_header_name = enclave.domain_config.connect.confirmation_header_name;
+        let confirmation_header_name = enclave.domain_config().connect.confirmation_header_name;
         Ok((
             EnclaveConnectionResources {
                 connect_state: &self.connect,

@@ -55,6 +55,7 @@ static E164_ONLY_RECIPIENT: LazyLock<FullRecipientData> = LazyLock::new(|| {
         blocked: false,
         blocked_at: None,
         visibility: Default::default(),
+        hidden_at: None,
         profile_sharing: false,
         profile_given_name: None,
         profile_family_name: None,
@@ -62,6 +63,7 @@ static E164_ONLY_RECIPIENT: LazyLock<FullRecipientData> = LazyLock::new(|| {
         identity_key: None,
         identity_state: Default::default(),
         nickname: None,
+        shared_name: None,
         system_given_name: "".to_owned(),
         system_family_name: "".to_owned(),
         system_nickname: "".to_owned(),
@@ -83,6 +85,7 @@ static PNI_ONLY_RECIPIENT: LazyLock<FullRecipientData> = LazyLock::new(|| {
         blocked: false,
         blocked_at: None,
         visibility: Default::default(),
+        hidden_at: None,
         profile_sharing: false,
         profile_given_name: None,
         profile_family_name: None,
@@ -93,6 +96,7 @@ static PNI_ONLY_RECIPIENT: LazyLock<FullRecipientData> = LazyLock::new(|| {
         system_family_name: "".to_owned(),
         system_nickname: "".to_owned(),
         nickname: None,
+        shared_name: None,
         avatar_color: None,
         note: "".into(),
         key_transparency_data: None,
@@ -105,6 +109,8 @@ static CALL_LINK_RECIPIENT: LazyLock<FullRecipientData> = LazyLock::new(|| {
 });
 static RELEASE_NOTES_RECIPIENT: LazyLock<FullRecipientData> =
     LazyLock::new(|| FullRecipientData::new(Destination::ReleaseNotes));
+static DELETED_CONTACT_RECIPIENT: LazyLock<FullRecipientData> =
+    LazyLock::new(|| FullRecipientData::new(Destination::DeletedContact));
 
 impl TestContext {
     pub(super) const CONTACT_ID: RecipientId = RecipientId(123456789);
@@ -114,6 +120,7 @@ impl TestContext {
     pub(super) const GROUP_ID: RecipientId = RecipientId(7000000);
     pub(super) const CALL_LINK_ID: RecipientId = RecipientId(0xCA77);
     pub(super) const RELEASE_NOTES_ID: RecipientId = RecipientId(9000);
+    pub(super) const DELETED_CONTACT_ID: RecipientId = RecipientId(0xDE1E7ED);
     pub(super) const NONEXISTENT_ID: RecipientId = RecipientId(9999);
 }
 
@@ -130,6 +137,7 @@ impl LookupPair<RecipientId, MinimalRecipientData, FullRecipientData> for TestCo
             Self::GROUP_ID => &GROUP_RECIPIENT,
             Self::CALL_LINK_ID => &CALL_LINK_RECIPIENT,
             Self::RELEASE_NOTES_ID => &RELEASE_NOTES_RECIPIENT,
+            Self::DELETED_CONTACT_ID => &DELETED_CONTACT_RECIPIENT,
             _ => return None,
         };
         Some((recipient.as_ref(), recipient))

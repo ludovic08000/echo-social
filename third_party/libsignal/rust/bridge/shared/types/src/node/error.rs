@@ -9,10 +9,15 @@ use std::fmt;
 use libsignal_net::infra::errors::{RetryLater, TransportConnectError};
 use libsignal_net::infra::ws::WebSocketConnectError;
 use libsignal_net_chat::api::backups::{BackupAuthCredentialRejected, GetUploadFormFailure};
-use libsignal_net_chat::api::keys::GetPreKeysFailure;
 use libsignal_net_chat::api::messages::UploadTooLarge;
 use libsignal_net_chat::grpc::devices::DeviceIdNotFoundInAccount;
+use libsignal_net_chat::grpc::keys::{GetPreKeysFailure, PreKeysNotFound};
+use libsignal_net_chat::grpc::one_time_donations::CreateStripeBoostError;
+use libsignal_net_chat::grpc::profiles::{
+    AuthGetProfileError, ProfileValidationError, SetProfileError, UnauthGetProfileError,
+};
 use libsignal_net_chat::grpc::usernames::UsernameNotAvailable;
+use libsignal_net_chat::grpc::{login_purchase, subscriptions};
 use neon::thread::LocalKey;
 #[cfg(feature = "signal-media")]
 use signal_media::sanitize::mp4::{Error as Mp4Error, ParseError as Mp4ParseError};
@@ -113,6 +118,12 @@ impl std::fmt::Display for ThrownException {
 
 impl std::error::Error for ThrownException {}
 
+/// Describes how to convert a Rust error into a JavaScript error.
+///
+/// Errors that do not delegate to other errors, customize their messages, or provide extra
+/// properties can implement [`SimpleNodeError`] instead.
+///
+/// See also `Errors.ts`.
 pub trait SignalNodeError {
     fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError>;
 }
@@ -122,12 +133,19 @@ pub trait SignalNodeError {
 /// Implementing types get a straightforward blanket implementation of
 /// [`SignalNodeError`] that converts to a generic error with
 /// [`self.to_string()`](ToString::to_string) as the error message.
-pub trait DefaultSignalNodeError: ToString {}
+pub trait SimpleNodeError: ToString {
+    /// The specific error code the resulting object will use, with `None` representing a generic
+    /// failure.
+    fn js_error_name(&self) -> Option<&'static str> {
+        None
+    }
+}
 
-impl<S: DefaultSignalNodeError> SignalNodeError for S {
+impl<S: SimpleNodeError> SignalNodeError for S {
     fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
         let message = self.to_string();
-        new_js_error(cx, None, &message, operation_name, no_extra_properties)
+        let name = self.js_error_name();
+        new_js_error(cx, name, &message, operation_name, no_extra_properties)
     }
 }
 
@@ -135,7 +153,7 @@ const INVALID_MEDIA_INPUT: &str = "InvalidMediaInput";
 const IO_ERROR: &str = "IoError";
 const UNSUPPORTED_MEDIA_INPUT: &str = "UnsupportedMediaInput";
 
-impl DefaultSignalNodeError for IllegalArgumentError {}
+impl SimpleNodeError for IllegalArgumentError {}
 
 impl SignalNodeError for SignalProtocolError {
     fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
@@ -230,17 +248,33 @@ impl SignalNodeError for SignalProtocolError {
     }
 }
 
-impl DefaultSignalNodeError for libsignal_protocol::FingerprintError {}
+impl SimpleNodeError for libsignal_protocol::FingerprintError {}
 
-impl DefaultSignalNodeError for device_transfer::Error {}
+impl SimpleNodeError for device_transfer::Error {}
 
-impl DefaultSignalNodeError for attest::hsm_enclave::Error {}
+impl SimpleNodeError for attest::hsm_enclave::Error {}
 
-impl DefaultSignalNodeError for attest::enclave::Error {}
+impl SimpleNodeError for attest::enclave::Error {}
 
-impl DefaultSignalNodeError for signal_crypto::Error {}
+impl SimpleNodeError for signal_crypto::Error {}
 
-impl DefaultSignalNodeError for libsignal_account_keys::Error {}
+impl SimpleNodeError for libsignal_provisioning::ProvisioningError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        match self {
+            Self::InvalidProtobuf
+            | Self::MalformedPubkey
+            | Self::MalformedBody
+            | Self::InvalidBodyVer(_)
+            | Self::NonContributoryKey
+            | Self::InvalidPubkeyVer(_)
+            | Self::InvalidMac
+            | Self::InvalidPadding
+            | Self::InvalidHpkeSealedMessage => Some("InvalidProvisioningMessage"),
+        }
+    }
+}
+
+impl SimpleNodeError for libsignal_account_keys::Error {}
 
 impl SignalNodeError for libsignal_net::svr2::Error {
     fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
@@ -308,13 +342,13 @@ impl SignalNodeError for libsignal_net::svrb::Error {
     }
 }
 
-impl DefaultSignalNodeError for zkgroup::ZkGroupVerificationFailure {}
+impl SimpleNodeError for zkgroup::ZkGroupVerificationFailure {}
 
-impl DefaultSignalNodeError for zkgroup::ZkGroupDeserializationFailure {}
+impl SimpleNodeError for zkgroup::ZkGroupDeserializationFailure {}
 
-impl SignalNodeError for usernames::UsernameError {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        let name = match &self {
+impl SimpleNodeError for usernames::UsernameError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
             Self::BadNicknameCharacter => "BadNicknameCharacter",
             Self::NicknameTooShort => "NicknameTooShort",
             Self::NicknameTooLong => "NicknameTooLong",
@@ -327,39 +361,29 @@ impl SignalNodeError for usernames::UsernameError {
             Self::DiscriminatorCannotHaveLeadingZeros => "DiscriminatorCannotHaveLeadingZeros",
             Self::BadDiscriminatorCharacter => "BadDiscriminatorCharacter",
             Self::DiscriminatorTooLarge => "DiscriminatorTooLarge",
-        };
-        let message = self.to_string();
-        new_js_error(
-            cx,
-            Some(name),
-            &message,
-            operation_name,
-            no_extra_properties,
-        )
+        })
     }
 }
 
-impl DefaultSignalNodeError for usernames::ProofVerificationFailure {}
+impl SimpleNodeError for usernames::ProofVerificationFailure {}
 
-impl SignalNodeError for usernames::UsernameLinkError {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        let name = match &self {
+impl SimpleNodeError for usernames::UsernameLinkError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        match self {
             Self::InputDataTooLong => Some("InputDataTooLong"),
             Self::InvalidEntropyDataLength => Some("InvalidEntropyDataLength"),
             Self::UsernameLinkDataTooShort
             | Self::HmacMismatch
             | Self::BadCiphertext
             | Self::InvalidDecryptedDataStructure => Some("InvalidUsernameLinkEncryptedData"),
-        };
-        let message = self.to_string();
-        new_js_error(cx, name, &message, operation_name, no_extra_properties)
+        }
     }
 }
 
 #[cfg(feature = "signal-media")]
-impl SignalNodeError for Mp4Error {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        let name = match &self {
+impl SimpleNodeError for Mp4Error {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
             Mp4Error::Io(_) => IO_ERROR,
             Mp4Error::Parse(err) => match err.kind {
                 Mp4ParseError::InvalidBoxLayout
@@ -370,22 +394,14 @@ impl SignalNodeError for Mp4Error {
                 | Mp4ParseError::UnsupportedBoxLayout
                 | Mp4ParseError::UnsupportedFormat(_) => UNSUPPORTED_MEDIA_INPUT,
             },
-        };
-        let message = self.to_string();
-        new_js_error(
-            cx,
-            Some(name),
-            &message,
-            operation_name,
-            no_extra_properties,
-        )
+        })
     }
 }
 
 #[cfg(feature = "signal-media")]
-impl SignalNodeError for WebpError {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        let name = match &self {
+impl SimpleNodeError for WebpError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
             WebpError::Io(_) => IO_ERROR,
             WebpError::Parse(err) => match err.kind {
                 WebpParseError::InvalidChunkLayout
@@ -397,15 +413,7 @@ impl SignalNodeError for WebpError {
                     UNSUPPORTED_MEDIA_INPUT
                 }
             },
-        };
-        let message = self.to_string();
-        new_js_error(
-            cx,
-            Some(name),
-            &message,
-            operation_name,
-            no_extra_properties,
-        )
+        })
     }
 }
 
@@ -471,9 +479,9 @@ impl SignalNodeError for libsignal_net::chat::ConnectError {
     }
 }
 
-impl SignalNodeError for libsignal_net::chat::SendError {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        let name = match self {
+impl SimpleNodeError for libsignal_net::chat::SendError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        match self {
             Self::Disconnected => Some("ChatServiceInactive"),
             Self::ConnectionInvalidated => Some("ConnectionInvalidated"),
             Self::ConnectedElsewhere => Some("ConnectedElsewhere"),
@@ -485,9 +493,7 @@ impl SignalNodeError for libsignal_net::chat::SendError {
             {
                 Some(IO_ERROR)
             }
-        };
-        let message = self.to_string();
-        new_js_error(cx, name, &message, operation_name, no_extra_properties)
+        }
     }
 }
 
@@ -547,11 +553,9 @@ impl SignalNodeError for libsignal_net_chat::api::RateLimitChallenge {
     }
 }
 
-impl SignalNodeError for http::uri::InvalidUri {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        let name = Some("InvalidUri");
-        let message = self.to_string();
-        new_js_error(cx, name, &message, operation_name, no_extra_properties)
+impl SimpleNodeError for http::uri::InvalidUri {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("InvalidUri")
     }
 }
 
@@ -612,49 +616,24 @@ impl SignalNodeError for std::convert::Infallible {
     }
 }
 
-impl SignalNodeError for UploadTooLarge {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        new_js_error(
-            cx,
-            Some("UploadTooLarge"),
-            &self.to_string(),
-            operation_name,
-            no_extra_properties,
-        )
+impl SimpleNodeError for UploadTooLarge {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("UploadTooLarge")
     }
 }
 
-impl SignalNodeError for GetUploadFormFailure {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        let msg = self.to_string();
+impl SimpleNodeError for GetUploadFormFailure {
+    fn js_error_name(&self) -> Option<&'static str> {
         match self {
-            GetUploadFormFailure::Unauthorized => new_js_error(
-                cx,
-                Some("RequestUnauthorized"),
-                &msg,
-                operation_name,
-                no_extra_properties,
-            ),
-            GetUploadFormFailure::UploadTooLarge => new_js_error(
-                cx,
-                Some("UploadTooLarge"),
-                &msg,
-                operation_name,
-                no_extra_properties,
-            ),
+            GetUploadFormFailure::Unauthorized => Some("RequestUnauthorized"),
+            GetUploadFormFailure::UploadTooLarge => Some("UploadTooLarge"),
         }
     }
 }
 
-impl SignalNodeError for BackupAuthCredentialRejected {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        new_js_error(
-            cx,
-            Some("RequestUnauthorized"),
-            &self.to_string(),
-            operation_name,
-            no_extra_properties,
-        )
+impl SimpleNodeError for BackupAuthCredentialRejected {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("RequestUnauthorized")
     }
 }
 
@@ -745,27 +724,47 @@ impl SignalNodeError for libsignal_net_chat::api::messages::SealedSendFailure {
     }
 }
 
-impl SignalNodeError for DeviceIdNotFoundInAccount {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        new_js_error(
-            cx,
-            Some("DeviceIdNotFound"),
-            &self.to_string(),
-            operation_name,
-            no_extra_properties,
-        )
+impl SimpleNodeError for DeviceIdNotFoundInAccount {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("DeviceIdNotFound")
     }
 }
 
-impl SignalNodeError for UsernameNotAvailable {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        new_js_error(
-            cx,
-            Some("UsernameNotAvailable"),
-            &self.to_string(),
-            operation_name,
-            no_extra_properties,
-        )
+impl SimpleNodeError for libsignal_net_chat::grpc::provisioning::GetProvisioningPublicKeyError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::AddressNotFound => "ProvisioningAddressNotFound",
+            Self::PublicKeyMismatch => "ProvisioningPublicKeyMismatch",
+        })
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::provisioning::SendProvisioningMessageError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        match self {
+            Self::AddressNotFound => Some("ProvisioningAddressNotFound"),
+        }
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::provisioning::ProvisioningSessionExpired {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("ProvisioningSessionExpired")
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::provisioning::ReceiveProvisionMessageError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        match self {
+            Self::SessionExpired => Some("ProvisioningSessionExpired"),
+            Self::InvalidEnvelope => Some("InvalidProvisioningMessage"),
+        }
+    }
+}
+
+impl SimpleNodeError for UsernameNotAvailable {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("UsernameNotAvailable")
     }
 }
 
@@ -787,6 +786,15 @@ impl SignalNodeError for libsignal_net_chat::api::messages::UnsealedSendFailure 
                 operation_name,
                 extra_props_for_mismatched_devices([mismatched_device_error]),
             ),
+        }
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::backups::RedeemBackupReceiptFailure {
+    fn js_error_name(&self) -> Option<&'static str> {
+        match self {
+            Self::InvalidOrExpiredReceipt => Some("InvalidReceipt"),
+            Self::MissingBackupId => Some("MissingBackupId"),
         }
     }
 }
@@ -846,6 +854,11 @@ mod registration {
         RegistrationLock(RegistrationLock),
         RecoveryVerificationFailed,
         DeviceTransferPossibleNotSkipped,
+        RegisterAccountRequestRejected,
+        InvalidSession,
+        InvalidReceipt,
+        RecoveryPasswordRequired,
+        OneTimePasswordRequired,
     }
 
     impl SignalNodeError for BridgedErrorVariant {
@@ -957,6 +970,26 @@ mod registration {
                     "RegistrationDeviceTransferPossibleNotSkipped",
                     "device transfer is possible but wasn't explicitly skipped",
                 ),
+                Self::RegisterAccountRequestRejected => (
+                    "RegisterAccountRequestRejected",
+                    "the server rejected the request",
+                ),
+                Self::InvalidSession => (
+                    "RegistrationInvalidSession",
+                    "the verification session is unverified or no longer exists",
+                ),
+                Self::InvalidReceipt => (
+                    "RegistrationInvalidReceipt",
+                    "the receipt credential presentation was not accepted",
+                ),
+                Self::RecoveryPasswordRequired => (
+                    "RegistrationRecoveryPasswordRequired",
+                    "a recovery password is required",
+                ),
+                Self::OneTimePasswordRequired => (
+                    "RegistrationOneTimePasswordRequired",
+                    "a valid one-time password is required",
+                ),
             };
             new_js_error(cx, Some(name), message, operation_name, no_extra_properties)
         }
@@ -1037,21 +1070,19 @@ mod registration {
                 RegisterAccountError::RegistrationLock(registration_lock) => {
                     Self::RegistrationLock(registration_lock)
                 }
+                RegisterAccountError::RequestRejected => Self::RegisterAccountRequestRejected,
+                RegisterAccountError::InvalidSession => Self::InvalidSession,
+                RegisterAccountError::InvalidReceipt => Self::InvalidReceipt,
+                RegisterAccountError::RecoveryPasswordRequired => Self::RecoveryPasswordRequired,
+                RegisterAccountError::OneTimePasswordRequired => Self::OneTimePasswordRequired,
             }
         }
     }
 }
 
-impl SignalNodeError for CancellationError {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        let message = self.to_string();
-        new_js_error(
-            cx,
-            Some("Cancelled"),
-            &message,
-            operation_name,
-            no_extra_properties,
-        )
+impl SimpleNodeError for CancellationError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("Cancelled")
     }
 }
 
@@ -1080,62 +1111,43 @@ impl SignalNodeError for libsignal_message_backup::ReadError {
     }
 }
 
-impl SignalNodeError for libsignal_net_chat::api::DisconnectedError {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        let message = self.to_string();
-        let name = match &self {
+impl SimpleNodeError for libsignal_net_chat::api::DisconnectedError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
             Self::ConnectedElsewhere => "ConnectedElsewhere",
             Self::ConnectionInvalidated => "ConnectionInvalidated",
             Self::Transport { .. } => IO_ERROR,
             Self::Closed => "ChatServiceInactive",
-        };
-        new_js_error(
-            cx,
-            Some(name),
-            &message,
-            operation_name,
-            no_extra_properties,
-        )
+        })
     }
 }
 
-impl SignalNodeError for libsignal_net_chat::api::keys::GetPreKeysFailure {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        let message = self.to_string();
-        let name = match self {
+impl SimpleNodeError for GetPreKeysFailure {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
             GetPreKeysFailure::Unauthorized => "RequestUnauthorized",
             GetPreKeysFailure::NotFound => "ServiceIdNotFound",
-        };
-        new_js_error(
-            cx,
-            Some(name),
-            &message,
-            operation_name,
-            no_extra_properties,
-        )
+        })
     }
 }
 
-impl SignalNodeError for libsignal_net_chat::api::keytrans::Error {
-    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
-        use libsignal_keytrans::Error as KtError;
+impl SimpleNodeError for PreKeysNotFound {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("ServiceIdNotFound")
+    }
+}
 
-        let message = self.to_string();
-        let name = match self {
+impl SimpleNodeError for libsignal_net_chat::api::keytrans::Error {
+    fn js_error_name(&self) -> Option<&'static str> {
+        use libsignal_keytrans::Error as KtError;
+        Some(match self {
             libsignal_net_chat::api::keytrans::Error::VerificationFailed(
                 KtError::VerificationFailed(_),
             ) => "KeyTransparencyVerificationFailed",
             libsignal_net_chat::api::keytrans::Error::VerificationFailed(_)
             | libsignal_net_chat::api::keytrans::Error::InvalidResponse(_)
             | libsignal_net_chat::api::keytrans::Error::InvalidRequest(_) => "KeyTransparencyError",
-        };
-        new_js_error(
-            cx,
-            Some(name),
-            &message,
-            operation_name,
-            no_extra_properties,
-        )
+        })
     }
 }
 
@@ -1156,14 +1168,318 @@ impl From<WithContext<ThrownException>> for std::io::Error {
     }
 }
 
-impl SignalNodeError for libsignal_net_chat::grpc::usernames::UsernameNotSet {
+impl SimpleNodeError for libsignal_net_chat::grpc::usernames::UsernameNotSet {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("UsernameNotSet")
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::usernames::ConfirmUsernameError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::ReservationNotFound => "UsernameReservationNotFound",
+            Self::UsernameNotAvailable => "UsernameNotAvailable",
+        })
+    }
+}
+
+impl SignalNodeError for login_purchase::ReceiptCredentialError {
+    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
+        let message = self.to_string();
+        let name = match &self {
+            Self::PaymentStillProcessing => "ReceiptCredentialErrorPaymentStillProcessing",
+            Self::PaymentRequired { .. } => "ReceiptCredentialErrorPaymentRequired",
+            Self::PaymentNotFound => "ReceiptCredentialErrorPaymentNotFound",
+            Self::ReceiptAlreadyIssued => "ReceiptCredentialErrorReceiptAlreadyIssued",
+        };
+        new_js_error(cx, Some(name), &message, operation_name, |cx| {
+            if let Self::PaymentRequired { charge_failure } = self {
+                let props = cx.empty_object();
+                // We can't use the nice converters here because we _directly_ throw an
+                // unconverted value.
+                let charge_failure: Handle<JsValue> = charge_failure
+                    .map(|cf| Ok(cf.convert_into(cx)?.upcast()))
+                    .transpose()?
+                    .unwrap_or_else(|| cx.null().upcast());
+                props.prop(cx, "_chargeFailure").set(charge_failure)?;
+                Ok(props.upcast())
+            } else {
+                no_extra_properties(cx)
+            }
+        })
+    }
+}
+
+impl SignalNodeError for subscriptions::ReceiptCredentialError {
+    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
+        let message = self.to_string();
+        let name = match &self {
+            Self::NoPaidInvoice => "ReceiptCredentialErrorPaymentStillProcessing",
+            Self::PaymentRequired { .. } => "ReceiptCredentialErrorPaymentRequired",
+            Self::SubscriberNotFound => "ReceiptCredentialErrorPaymentNotFound",
+            Self::ReceiptAlreadyIssued => "ReceiptCredentialErrorReceiptAlreadyIssued",
+        };
+        new_js_error(cx, Some(name), &message, operation_name, |cx| {
+            if let Self::PaymentRequired { charge_failure } = self {
+                let props = cx.empty_object();
+                // We can't use the nice converters here because we _directly_ throw an
+                // unconverted value.
+                let charge_failure: Handle<JsValue> = charge_failure
+                    .map(|cf| Ok(cf.convert_into(cx)?.upcast()))
+                    .transpose()?
+                    .unwrap_or_else(|| cx.null().upcast());
+                props.prop(cx, "_chargeFailure").set(charge_failure)?;
+                Ok(props.upcast())
+            } else {
+                no_extra_properties(cx)
+            }
+        })
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::accounts::GenerateTotpKeyError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::TooManyTotpKeys => "TooManyTotpKeys",
+            Self::TooManyMfaKeys => "TooManyMfaKeys",
+        })
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::accounts::ConfirmTotpKeyError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::OneTimePasswordNotVerified => "MfaNotVerified",
+            Self::TooManyMfaKeys => "TooManyMfaKeys",
+        })
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::accounts::StartWebAuthnRegistrationError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::TooManyMfaKeys => "TooManyMfaKeys",
+        })
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::accounts::FinishWebAuthnRegistrationError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::WebAuthnRegistrationUnsuccessful => "WebAuthnRegistrationUnsuccessful",
+            Self::TooManyMfaKeys => "TooManyMfaKeys",
+        })
+    }
+}
+
+impl SimpleNodeError for CreateStripeBoostError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
+            CreateStripeBoostError::InvalidSelection => "InvalidDonationSelection",
+            CreateStripeBoostError::InvalidDonationPermit => "InvalidDonationPermit",
+        })
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::accounts::MfaKeyNotFound {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("MfaKeyNotFound")
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::credentials::PhoneNumberMismatch {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("PhoneNumberMismatch")
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::accounts::MfaVerificationFailed {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some("MfaNotVerified")
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::api::profiles::ProfileKeyCredentialRequestError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::AuthFailed => "RequestUnauthorized",
+            Self::ProfileNotFound => "ProfileNotFound",
+        })
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::donations::RedeemDonationReceiptFailure {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::InvalidReceipt => "InvalidReceipt",
+            Self::AlreadyRedeemed => "ReceiptAlreadyRedeemed",
+        })
+    }
+}
+
+impl<E> SignalNodeError for crate::support::RequestOrArgumentError<E>
+where
+    libsignal_net_chat::api::RequestError<E>: SignalNodeError,
+{
+    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
+        match self {
+            Self::Request(e) => e.into_throwable(cx, operation_name),
+            Self::Argument(e) => e.into_throwable(cx, operation_name),
+        }
+    }
+}
+
+impl SignalNodeError
+    for libsignal_net_chat::grpc::profiles::InvalidAvatarUploadCredentialPresentation
+{
     fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
         new_js_error(
             cx,
-            Some("UsernameNotSet"),
+            Some("InvalidAvatarUploadCredentialPresentation"),
             &self.to_string(),
             operation_name,
             no_extra_properties,
         )
+    }
+}
+
+impl SignalNodeError for libsignal_net_chat::grpc::profiles::AccountMissingZkCredentialKey {
+    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
+        new_js_error(
+            cx,
+            Some("AccountMissingZkCredentialKey"),
+            &self.to_string(),
+            operation_name,
+            no_extra_properties,
+        )
+    }
+}
+
+impl SignalNodeError for SetProfileError {
+    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
+        match self {
+            SetProfileError::InvalidProfile(profile_validation_error) => new_js_error(
+                cx,
+                Some("SetProfileInvalidProfile"),
+                &self.to_string(),
+                operation_name,
+                |cx| {
+                    use libsignal_net_chat::grpc::profiles::ProfileFieldWithMaxLength::*;
+                    let props = cx.empty_object();
+                    let value: Handle<JsValue> = match profile_validation_error {
+                        ProfileValidationError::FieldTooLong {
+                            field,
+                            len,
+                            max_len,
+                        } => {
+                            let field = cx.string(match field {
+                                GivenName => "givenName",
+                                FamilyName => "familyName",
+                                About => "about",
+                                AboutEmoji => "aboutEmoji",
+                                Avatar => "avatar",
+                                PaymentAddress => "paymentAddress",
+                            });
+                            let len = cx.number(i32::try_from(len).expect("fits in i32"));
+                            let max_len = cx.number(i32::try_from(max_len).expect("fits in i32"));
+                            let err = cx.empty_object();
+                            err.prop(cx, "field").set(field)?;
+                            err.prop(cx, "len").set(len)?;
+                            err.prop(cx, "maxLen").set(max_len)?;
+                            let wrapper = cx.empty_object();
+                            wrapper.prop(cx, "fieldTooLong").set(err)?;
+                            wrapper.upcast()
+                        }
+                        ProfileValidationError::AvatarUrlInvalid => {
+                            cx.string("avatarUrlInvalid").upcast()
+                        }
+                    };
+                    props.prop(cx, "_profileValidationError").set(value)?;
+                    Ok(props.upcast())
+                },
+            ),
+            SetProfileError::ExpectedDataWriteConflict => new_js_error(
+                cx,
+                Some("SetProfileExpectedDataWriteConflict"),
+                &self.to_string(),
+                operation_name,
+                no_extra_properties,
+            ),
+            SetProfileError::ExpectedVersionWriteConflict {
+                current_profile_version,
+            } => new_js_error(
+                cx,
+                Some("SetProfileExpectedVersionWriteConflict"),
+                &self.to_string(),
+                operation_name,
+                |cx| {
+                    let props = cx.empty_object();
+                    let value = if let Some(current_profile_version) = current_profile_version {
+                        JsUint8Array::from_slice(cx, &current_profile_version.hex_bytes())?
+                            .upcast::<JsValue>()
+                    } else {
+                        JsNull::new(cx).upcast()
+                    };
+                    props.prop(cx, "_currentProfileVersion").set(value)?;
+                    Ok(props.upcast())
+                },
+            ),
+            SetProfileError::PaymentsForbiddenInRegion => new_js_error(
+                cx,
+                Some("SetProfilePaymentsForbiddenInRegion"),
+                &self.to_string(),
+                operation_name,
+                no_extra_properties,
+            ),
+            SetProfileError::IndeterminatePhoneNumberSharingDisallowedOnOutgoingProfiles => {
+                new_js_error(
+                    cx,
+                    Some("IoError"),
+                    &self.to_string(),
+                    operation_name,
+                    no_extra_properties,
+                )
+            }
+        }
+    }
+}
+
+impl SignalNodeError for AuthGetProfileError {
+    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
+        new_js_error(
+            cx,
+            Some(match self {
+                AuthGetProfileError::ProfileNotFound => "ProfileNotFound",
+                AuthGetProfileError::ProfileDecodeError { log_safe: _ } => "ProfileCantBeDecoded",
+            }),
+            &self.to_string(),
+            operation_name,
+            no_extra_properties,
+        )
+    }
+}
+
+impl SignalNodeError for UnauthGetProfileError {
+    fn into_throwable<'cx>(self, cx: &mut Cx<'cx>, operation_name: &str) -> Handle<'cx, JsError> {
+        new_js_error(
+            cx,
+            Some(match self {
+                UnauthGetProfileError::ProfileNotFound => "ProfileNotFound",
+                UnauthGetProfileError::ProfileDecodeError { log_safe: _ } => "ProfileCantBeDecoded",
+                UnauthGetProfileError::FailedUnidentifiedAuthorization => "RequestUnauthorized",
+            }),
+            &self.to_string(),
+            operation_name,
+            no_extra_properties,
+        )
+    }
+}
+
+impl SimpleNodeError for libsignal_net_chat::grpc::profiles::GetCapabilitiesError {
+    fn js_error_name(&self) -> Option<&'static str> {
+        Some(match self {
+            libsignal_net_chat::grpc::profiles::GetCapabilitiesError::AccountNotFound => "ServiceIdNotFound",
+            libsignal_net_chat::grpc::profiles::GetCapabilitiesError::FailedUnidentifiedAuthorization => "RequestUnauthorized",
+        })
     }
 }

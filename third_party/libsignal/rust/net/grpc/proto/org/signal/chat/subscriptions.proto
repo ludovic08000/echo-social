@@ -21,7 +21,7 @@ import "org/signal/chat/tag.proto";
 service Subscriptions {
   option (require.auth) = AUTH_ONLY_ANONYMOUS;
   // Creates a subscriber record if it does not exist, otherwise refreshes its last access time.
-
+  //
   //  Subscribers MUST periodically hit this endpoint to update the access time on the subscription record. Subscribers
   //  SHOULD attempt to make an update call approximately every 3 days. Not accessing this endpoint for an extended
   //  period of time will result in the subscription being canceled.
@@ -33,10 +33,14 @@ service Subscriptions {
   // cancelling a subscription from storekit to keep server data up to date.
   rpc DeleteSubscriber(DeleteSubscriberRequest) returns (DeleteSubscriberResponse) {}
 
-  // Returns a client secret that can be used to set up a new payment method with the payment processor.
-  rpc CreatePaymentMethod(CreatePaymentMethodRequest) returns (CreatePaymentMethodResponse) {}
+  // Returns a Stripe client secret that can be used to set up a new payment method with Stripe.
+  rpc CreateStripePaymentMethod(CreateStripePaymentMethodRequest) returns (CreateStripePaymentMethodResponse) {}
 
   // Returns a PayPal billing agreement approval URL and token that can be used to set up PayPal as a payment method.
+  //
+  // The presented billing agreement may be localized. Callers should set their
+  // language preferences via gRPC metadata on the request with the key
+  // "Accept-Language": https://datatracker.ietf.org/doc/html/rfc3282#section-3
   rpc CreatePayPalPaymentMethod(CreatePayPalPaymentMethodRequest) returns (CreatePayPalPaymentMethodResponse) {}
 
   // Sets the default payment method for a subscriber.
@@ -45,7 +49,7 @@ service Subscriptions {
   // Sets the subscription level and currency for a subscriber.
   rpc SetSubscriptionLevel(SetSubscriptionLevelRequest) returns (SetSubscriptionLevelResponse) {}
 
-  // Returns information about the current subscription associated with the provided subscriberId if one exists.
+  // Returns information about the current subscription associated with the provided subscriber_id if one exists.
   //
   // Although it uses [Stripe's values](https://stripe.com/docs/billing/subscriptions/overview#subscription-statuses),
   // the status field in the response is generic, with [Braintree-specific values](https://developer.paypal.com/braintree/docs/guides/recurring-billing/overview#subscription-statuses) mapped
@@ -61,7 +65,7 @@ service Subscriptions {
   // invoice. Clients SHOULD retry requests at this endpoint with the same ReceiptCredentialRequest value until
   // receiving a response. After receiving a response, clients should then compute the ReceiptCredentialPresentation
   // and redeem it at the receipt redemption endpoint. Once the first attempt is made there, the same
-  // ReceiptCredentialRequest MUST NOT be used again to request receipt credentials.
+  // ReceiptCredentialRequest MUST NOT be used again to request a receipt credential.
   //
   // Note that you may in fact redeem TWO or more invoices for the same ReceiptCredentialRequest while retrying this
   // operation if a later invoice gets paid while you are retrying. However, the returned receipt is always for the
@@ -71,7 +75,7 @@ service Subscriptions {
   // cannot be redeemed.
   //
   // Clients MUST validate that the generated receipt credential's level and expiration matches their expectations.
-  rpc GetReceiptCredentials(GetReceiptCredentialsRequest) returns (GetReceiptCredentialsResponse) {}
+  rpc GetReceiptCredential(GetReceiptCredentialRequest) returns (GetReceiptCredentialResponse) {}
 
   // Set a token that represents an IAP subscription made with App Store/Google Play Billing.
   //
@@ -80,7 +84,7 @@ service Subscriptions {
   // 2. [Create a subscription](https://developer.apple.com/documentation/storekit/in-app_purchase/) with the App Store
   //    directly via StoreKit and obtain a originalTransactionId.
   // 3. Call this RPC with the originalTransactionId
-  // 4. Obtain a receipt via GetReceiptCredentials which can then be used to obtain the
+  // 4. Obtain a receipt via GetReceiptCredential which can then be used to obtain the
   //    entitlement
   //
   // Play Billing: Set a purchaseToken that represents an IAP subscription made with Google Play Billing.
@@ -91,24 +95,29 @@ service Subscriptions {
   //    directly and obtain a purchaseToken. Do not [acknowledge](https://developer.android.com/google/play/billing/integrate#subscriptions)
   //    the purchaseToken.
   // 3. Call this RPC with the purchaseToken
-  // 4. Obtain a receipt via GetReceiptCredentials which can then be used to obtain the
+  // 4. Obtain a receipt via GetReceiptCredential which can then be used to obtain the
   //    entitlement
   //
-  // After calling this method, the payment is confirmed. Callers must durably store their subscriberId before calling
+  // After calling this method, the payment is confirmed. Callers must durably store their subscriber_id before calling
   // this method to ensure their payment is tracked.
   //
-  // Once a purchaseToken to is posted to a subscriberId, the same subscriberId must not be used with another payment
-  // method. A different playbilling purchaseToken can be posted to the same subscriberId, in this case the subscription
+  // Once a purchaseToken to is posted to a subscriber_id, the same subscriber_id must not be used with another payment
+  // method. A different playbilling purchaseToken can be posted to the same subscriber_id, in this case the subscription
   // associated with the old purchaseToken will be cancelled.
   rpc SetIapSubscription(SetIapSubscriptionRequest) returns (SetIapSubscriptionResponse) {}
 
-  // Returns a localized bank mandate for the specified bank transfer type
+  // Returns a localized bank mandate for the specified bank transfer type.
+  //
+  // Callers should set their language preferences via an "Accept-Language"
+  // header on the request:
+  // https://datatracker.ietf.org/doc/html/rfc3282#section-3
   rpc GetBankMandate(GetBankMandateRequest) returns (GetBankMandateResponse) {}
 }
 
 message UpdateSubscriberRequest {
+  // New subscriber-ids must be a randomly-generated 32 byte byte-string.
   bytes subscriber_id = 1 [(require.exactlySize) = 32];
-  // A libsignal DonationPermit from rpc Donations.CreateDonationPermit.
+  // A libsignal DonationPermit from rpc Donations.CreateDonationPermits.
   // Not required if the subscriber already exists.
   bytes donation_permit = 2;
 }
@@ -116,20 +125,19 @@ message UpdateSubscriberRequest {
 message UpdateSubscriberResponse {
   oneof response {
     google.protobuf.Empty success = 1;
-    // subscriberId authentication failure
-    errors.FailedUnidentifiedAuthorization subscriber_id_mismatch = 2 [(tag.reason) = "subscriber_id_mismatch"];
     // The donation permit was expired or already spent
-    errors.FailedZkAuthentication permit_rejected = 3 [(tag.reason) = "permit_rejected"];
+    errors.FailedZkAuthentication permit_rejected = 2 [(tag.reason) = "permit_rejected"];
   }
 }
 
 message DeleteSubscriberRequest {
-  bytes subscriberId = 1 [(require.exactlySize) = 32];
+  bytes subscriber_id = 1 [(require.exactlySize) = 32];
 }
 
 message DeleteSubscriberResponse {
   oneof response {
     google.protobuf.Empty success = 1;
+    // The subscriber did not exist
     errors.NotFound subscriber_not_found = 2 [(tag.reason) = "subscriber_not_found"];
     // The associated subscription is not a type that can be cancelled by the server. Cancel client-side, and then retry.
     errors.FailedPrecondition cannot_cancel_subscription = 3 [(tag.reason) = "cannot_cancel_subscription"];
@@ -172,71 +180,71 @@ enum SubscriptionStatus {
   SUBSCRIPTION_STATUS_UNPAID = 5;
 }
 
-message CreatePaymentMethodRequest {
-  // Only PAYMENT_METHOD_CARD, PAYMENT_METHOD_SEPA_DEBIT, and PAYMENT_METHOD_IDEAL are supported;
-  // other values will result in an INVALID_ARGUMENT error.
+message CreateStripePaymentMethodRequest {
   bytes subscriber_id = 1 [(require.exactlySize) = 32];
-  PaymentMethod payment_method = 2 [(require.specified) = true];
-  // a libsignal DonationPermit from rpc Donations.CreateDonationPermit
+  // The payment method. Only card, SEPA Direct Debit, and iDEAL are supported.
+  PaymentMethod payment_method = 2 [(require.allowedValues) = {
+    enums: ["PAYMENT_METHOD_CARD", "PAYMENT_METHOD_SEPA_DEBIT", "PAYMENT_METHOD_IDEAL"]
+  }];
+  // a libsignal DonationPermit from rpc Donations.CreateDonationPermits
   bytes donation_permit = 3 [(require.nonEmpty) = true];
 }
 
-message CreatePaymentMethodResponse {
-  message CreatePaymentMethodResult {
-    string clientSecret = 1;
-    PaymentProvider paymentProvider = 2;
+message CreateStripePaymentMethodResponse {
+  message CreateStripePaymentMethodResult {
+    string client_secret = 1;
   }
 
   oneof response {
-    CreatePaymentMethodResult result = 1;
+    CreateStripePaymentMethodResult result = 1;
+    // The subscriber did not exist
     errors.NotFound subscriber_not_found = 2 [(tag.reason) = "subscriber_not_found"];
-    // subscriberId authentication failure
-    errors.FailedUnidentifiedAuthorization subscriber_id_mismatch = 3 [(tag.reason) = "subscriber_id_mismatch"];
-    // New payment processor does not match existing processor associated with the subscription
-    errors.FailedPrecondition subscription_processor_conflict = 4 [(tag.reason) = "subscription_processor_conflict"];
+    // New payment processor does not match existing processor associated with
+    // the subscription
+    errors.FailedPrecondition subscription_processor_conflict = 3 [(tag.reason) = "subscription_processor_conflict"];
     // The donation permit was expired or already spent
-    errors.FailedZkAuthentication permit_rejected = 5 [(tag.reason) = "permit_rejected"];
+    errors.FailedZkAuthentication permit_rejected = 4 [(tag.reason) = "permit_rejected"];
   }
 }
 
 message CreatePayPalPaymentMethodRequest {
-  bytes subscriberId = 1 [(require.exactlySize) = 32];
+  bytes subscriber_id = 1 [(require.exactlySize) = 32];
   // a callback URL (e.g. an in-client URL handler) for when the user approved the payment
-  string returnUrl = 2;
+  string return_url = 2;
   // a callback URL (e.g. an in-client URL handler) for when the user did not approve the payment
-  string cancelUrl = 3;
+  string cancel_url = 3;
 }
 
 message CreatePayPalPaymentMethodResponse {
   message CreatePayPalPaymentMethodResult {
     // a URL to open where the user may approve the payment
-    string approvalUrl = 1;
+    string approval_url = 1;
     // an opaque PayPal payment identifier to use with SetDefaultPaymentMethodRequest
     string token = 2;
   }
 
   oneof response {
     CreatePayPalPaymentMethodResult result = 1;
+    // The subscriber did not exist
     errors.NotFound subscriber_not_found = 2 [(tag.reason) = "subscriber_not_found"];
-    // subscriberId authentication failure
-    errors.FailedUnidentifiedAuthorization subscriber_id_mismatch = 3 [(tag.reason) = "subscriber_id_mismatch"];
-    // New payment processor does not match existing processor associated with the subscription
-    errors.FailedPrecondition subscription_processor_conflict = 4 [(tag.reason) = "subscription_processor_conflict"];
+    // New payment processor does not match existing processor associated with
+    // the subscription
+    errors.FailedPrecondition subscription_processor_conflict = 3 [(tag.reason) = "subscription_processor_conflict"];
   }
 }
 
 message SetDefaultPaymentMethodRequest {
   message StripePaymentMethod {
-    string paymentMethodToken = 1 [(require.nonEmpty) = true];
+    string payment_method_token = 1 [(require.nonEmpty) = true];
   }
   message BraintreePaymentMethod {
-    string paymentMethodToken = 1 [(require.nonEmpty) = true];
+    string payment_method_token = 1 [(require.nonEmpty) = true];
   }
   message SepaPaymentMethod {
-    string setupIntentId = 1 [(require.nonEmpty) = true];
+    string setup_intent_id = 1 [(require.nonEmpty) = true];
   }
 
-  bytes subscriberId = 1 [(require.exactlySize) = 32];
+  bytes subscriber_id = 1 [(require.exactlySize) = 32];
   oneof request {
     StripePaymentMethod stripe = 2;
     BraintreePaymentMethod braintree = 3;
@@ -247,20 +255,22 @@ message SetDefaultPaymentMethodRequest {
 message SetDefaultPaymentMethodResponse {
   oneof response {
     google.protobuf.Empty success = 1;
+    // The subscriber did not exist, or the referenced setup intent was not found
     errors.NotFound subscriber_not_found = 2 [(tag.reason) = "subscriber_not_found"];
-    // subscriberId authentication failure
-    errors.FailedUnidentifiedAuthorization subscriber_id_mismatch = 3 [(tag.reason) = "subscriber_id_mismatch"];
-    errors.FailedPrecondition payment_method_not_set_up = 4 [(tag.reason) = "payment_method_not_set_up"];
-    // Payment processor does not match existing processor associated with the subscription
-    errors.FailedPrecondition subscription_processor_conflict = 5 [(tag.reason) = "subscription_processor_conflict"];
+    // The request could not be applied in the subscriber's current state. This
+    // typically indicates a client bug or an out-of-date client. Either
+    // - No payment method has been created for the subscriber
+    // - The provided payment method has not finished being set up with the
+    //   processor
+    errors.FailedPrecondition failed_precondition = 3 [(tag.reason) = "failed_precondition"];
   }
 }
 
 message SetSubscriptionLevelRequest {
-  bytes subscriberId = 1 [(require.exactlySize) = 32];
+  bytes subscriber_id = 1 [(require.exactlySize) = 32];
   uint64 level = 2;
   string currency = 3;
-  string idempotencyKey = 4;
+  string idempotency_key = 4;
 }
 
 // Information about a charge failure.
@@ -301,32 +311,25 @@ message PaymentRequired {
 }
 
 message SetSubscriptionLevelResponse {
-  message SetSubscriptionLevelResult {
-    uint64 level = 1;
-  }
-
   oneof response {
-    SetSubscriptionLevelResult success = 1;
+    google.protobuf.Empty success = 1;
+    // The subscriber did not exist
     errors.NotFound subscriber_not_found = 2 [(tag.reason) = "subscriber_not_found"];
-    // subscriberId authentication failure
-    errors.FailedUnidentifiedAuthorization subscriber_id_mismatch = 3 [(tag.reason) = "subscriber_id_mismatch"];
-    // New payment processor does not match existing processor associated with the subscription
-    errors.FailedPrecondition subscription_processor_conflict = 4 [(tag.reason) = "subscription_processor_conflict"];
-    errors.FailedPrecondition payment_method_not_set_up = 5 [(tag.reason) = "payment_method_not_set_up"];
-    // The payment processor does not support this operation
-    errors.FailedPrecondition unsupported_operation = 6 [(tag.reason) = "unsupported_operation"];
-    // The requested level was invalid
-    errors.FailedPrecondition unsupported_level = 7 [(tag.reason) = "unsupported_level"];
-    // The requested currency was invalid
-    errors.FailedPrecondition unsupported_currency = 8 [(tag.reason) = "unsupported_currency"];
-    // The card could not be charged
-    errors.FailedPrecondition payment_requires_action = 9 [(tag.reason) = "payment_requires_action"];
-    // Cannot transition from existing level to the requested level
-    errors.FailedPrecondition invalid_level_transition = 10 [(tag.reason) = "invalid_level_transition"];
-    // The idempotency key was invalid or re-used with a modified request
-    errors.FailedPrecondition invalid_idempotency_key = 11 [(tag.reason) = "invalid_idempotency_key"];
-    // The payment failed; see charge failure details
-    ChargeFailure charge_failure = 12 [(tag.reason) = "charge_failure"];
+    // The request could not be applied in the subscriber's current state. This
+    // typically indicates a client bug or an out-of-date client. Some examples:
+    //  - the client failed to first set up a payment method
+    //  - the requested level cannot be transitioned to from the existing level
+    //  - the payment needs additional authorization before processing
+    // The FailedPrecondition will contain the specific reason for the failure.
+    errors.FailedPrecondition failed_precondition = 3 [(tag.reason) = "failed_precondition"];
+    // The request contained a currency or level that is not supported. The
+    // violated constraint may be present in the product configuration, clients
+    // can attempt a refresh of ProductConfiguration/GetConfiguration before
+    // giving up.
+    errors.FailedPrecondition invalid_selection = 4 [(tag.reason) = "invalid_selection"];
+    // The payment method could not be charged. If the processor declined the
+    // charge, charge_failure will be present.
+    PaymentRequired payment_required = 5 [(tag.reason) = "payment_required"];
   }
 }
 
@@ -338,7 +341,7 @@ message SetIapSubscriptionRequest {
     string purchase_token = 1 [(require.nonEmpty) = true];
   }
 
-  bytes subscriberId = 1 [(require.exactlySize) = 32];
+  bytes subscriber_id = 1 [(require.exactlySize) = 32];
   oneof request {
     AppStorePurchase app_store = 2;
     PlayBillingPurchase play_billing = 3;
@@ -352,42 +355,45 @@ message SetIapSubscriptionResponse {
 
   oneof response {
     SetIapSubscriptionResult success = 1;
+    // The subscriber did not exist or the provided purchase identifier does not exist
     errors.NotFound subscriber_not_found = 2 [(tag.reason) = "subscriber_not_found"];
-    // subscriberId authentication failure
-    errors.FailedUnidentifiedAuthorization subscriber_id_mismatch = 3 [(tag.reason) = "subscriber_id_mismatch"];
-    // New payment processor does not match existing processor associated with the subscription
-    errors.FailedPrecondition subscription_processor_conflict = 4 [(tag.reason) = "subscription_processor_conflict"];
-    errors.FailedPrecondition payment_required = 5 [(tag.reason) = "payment_required"];
-    errors.FailedPrecondition invalid_transaction = 6 [(tag.reason) = "invalid_transaction"];
+    // New payment processor does not match existing processor associated with
+    // the subscription
+    errors.FailedPrecondition subscription_processor_conflict = 3 [(tag.reason) = "subscription_processor_conflict"];
+    // The subscription is not in a purchase state that grants the user an
+    // entitlement
+    PaymentRequired payment_required = 4 [(tag.reason) = "payment_required"];
+    // The provided purchase identifier is malformed or the identified
+    // transaction is not supported for use at this endpoint
+    errors.FailedPrecondition invalid_transaction = 5 [(tag.reason) = "invalid_transaction"];
   }
 }
 
-message GetReceiptCredentialsRequest {
-  bytes subscriberId = 1 [(require.exactlySize) = 32];
-  bytes receiptCredentialRequest = 2 [(require.exactlySize) = 97];
+message GetReceiptCredentialRequest {
+  bytes subscriber_id = 1 [(require.exactlySize) = 32];
+  bytes receipt_credential_request = 2 [(require.exactlySize) = 97];
 }
 
-message GetReceiptCredentialsResponse {
-  message GetReceiptCredentialsResult {
-    bytes receiptCredentialResponse = 1;
+message GetReceiptCredentialResponse {
+  message GetReceiptCredentialResult {
+    bytes receipt_credential_response = 1;
   }
 
   oneof response {
-    GetReceiptCredentialsResult success = 1;
+    GetReceiptCredentialResult success = 1;
+    // The subscriber did not exist or it did not have an associated subscription
     errors.NotFound subscriber_not_found = 2 [(tag.reason) = "subscriber_not_found"];
-    // subscriberId authentication failure
-    errors.FailedUnidentifiedAuthorization subscriber_id_mismatch = 3 [(tag.reason) = "subscriber_id_mismatch"];
     // No invoice has been issued for this subscription OR invoice is in 'draft' or 'open' state
-    errors.FailedPrecondition no_paid_invoice = 4 [(tag.reason) = "no_paid_invoice"];
+    errors.FailedPrecondition no_paid_invoice = 3 [(tag.reason) = "no_paid_invoice"];
     // Invoice is in any state other than 'draft', 'open', or 'paid'; Charge failure details may be present
-    PaymentRequired payment_required = 5 [(tag.reason) = "payment_required"];
+    PaymentRequired payment_required = 4 [(tag.reason) = "payment_required"];
     // Latest paid receipt on subscription was already redeemed for a receipt credential but with a different GetReceiptCredentialRequest
-    errors.FailedPrecondition already_redeemed = 6 [(tag.reason) = "already_redeemed"];
+    errors.FailedPrecondition already_redeemed = 5 [(tag.reason) = "already_redeemed"];
   }
 }
 
 message GetSubscriptionInformationRequest {
-  bytes subscriberId = 1 [(require.exactlySize) = 32];
+  bytes subscriber_id = 1 [(require.exactlySize) = 32];
 }
 
 message GetSubscriptionInformationResponse {
@@ -404,7 +410,7 @@ message GetSubscriptionInformationResponse {
     bool cancel_at_period_end = 5;
     // A three-letter ISO 4217 currency code for currency used in the subscription
     string currency = 6;
-    // The amount paid for the subscription in the currency's smallest unit
+    // The amount paid for the subscription in the currency's minor unit
     uint64 amount = 7;
     // The subscription's status, mapped to Stripe's statuses. trialing will never be returned
     SubscriptionStatus status = 8;
@@ -420,10 +426,10 @@ message GetSubscriptionInformationResponse {
 
   oneof response {
     Subscription success = 1;
+    // The subscriber exists but has no subscription with a payment processor
     google.protobuf.Empty no_subscription = 2;
+    // The subscriber did not exist
     errors.NotFound subscriber_not_found = 3 [(tag.reason) = "subscriber_not_found"];
-    // subscriberId authentication failure
-    errors.FailedUnidentifiedAuthorization subscriber_id_mismatch = 4 [(tag.reason) = "subscriber_id_mismatch"];
   }
 }
 

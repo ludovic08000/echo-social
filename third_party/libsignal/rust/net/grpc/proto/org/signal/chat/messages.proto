@@ -49,6 +49,9 @@ service Messages {
   // a STREAM_CLOSED error reason. A GetMessagesStreamClosed message will be
   // present in the error details.
   rpc GetMessages(stream GetMessagesRequest) returns (stream GetMessagesResponse) {}
+
+  // Reports a message as spam.
+  rpc ReportMessage(ReportMessageRequest) returns (ReportMessageResponse) {}
 }
 
 message GetMessagesRequest {
@@ -92,6 +95,12 @@ message GetMessagesResponse {
     // to deliver newly arrived messages.
     google.protobuf.Empty queue_empty = 2;
   }
+
+  // The time, in milliseconds since the Unix epoch, at which this response
+  // was sent, according to the server's clock. This can be helpful for detecting
+  // clock drift between the client and server, which can be important for
+  // time-sensitive messages.
+  uint64 server_time_epoch_millis = 3;
 }
 
 // Provides methods for sending "sealed sender" messages.
@@ -242,6 +251,7 @@ message SendSyncMessageRequest {
 message SendSealedSenderMessageRequest {
 
   // The service identifier of the account to which to deliver the message.
+  // If `destination` is a PNI, `authorization` must be a group send token.
   common.ServiceIdentifier destination = 1;
 
   // If true, this message will only be delivered to destination devices that
@@ -434,4 +444,19 @@ message ChallengeRequired {
   // resolved by simply waiting. May not be set if the challenge cannot be
   // resolved by waiting.
   optional uint64 retry_after_seconds = 3;
+}
+
+message ReportMessageRequest {
+  // The service identifier of the party that sent the offending message
+  common.ServiceIdentifier source_service_identifier = 1;
+
+  // The GUID of the offending message
+  bytes message_guid = 2 [(require.exactlySize) = 16];
+
+  // The spam-reporting token attached to the offending message
+  bytes report_spam_token = 3;
+}
+
+
+message ReportMessageResponse {
 }

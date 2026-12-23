@@ -5,10 +5,14 @@
 
 // WARNING: this file was automatically generated
 
+import type { Bytes } from '@signalapp/types';
+
 import * as Native from './Native.js';
 import type {
   /* eslint-disable @typescript-eslint/no-unused-vars */
+  BigIntMapFfiContents,
   GrpcTestCase,
+  StringMapFfiContents,
   {% for (ty, v) in ctx.derived_arg_converters|items -%}
     {{ ty|arg_ffi_type }},
   {%- endfor %}
@@ -18,23 +22,37 @@ import type {
   /* eslint-enable @typescript-eslint/no-unused-vars */
 } from './Native.js';
 
-import { ServiceId } from './Address.js';
+import { Aci, Pni, ServiceId, ServiceIdKind } from './Address.js';
+import * as EcKeys from './EcKeys.js';
+import * as ProtocolTypes from './ProtocolTypes.js';
 import * as zkgroup from './zkgroup/index.js';
 import * as uuid from './uuid.js';
 import ByteArray from './zkgroup/internal/ByteArray.js';
 import type { TokioAsyncContext } from './net.js';
 import type { CdnCredentials } from './net/chat/CdnCredentials.js';
+import type { DeviceSpecifier, PreKeysResponse } from './net/chat/PreKeys.js';
+import type { ProvisioningType } from './ProvisioningV2.js';
 import {
   DeviceId,
   Timestamp,
   cdnCredentialReturnConverter,
+  checkIdentityKeysStreamConverter,
   copyBackupMediaStreamConverter,
   deleteBackupMediaStreamConverter,
+  deviceSpecifierArgConverter,
   identity,
+  identityKeyOutcomeConverter,
+  preKeysReturnConverter,
+  provisioningTypeArgConverter,
   serviceIdArgConverter,
   grpcTestCaseConverter,
+  liftNull,
+  stringMapArgConverter,
+  stringMapResultConverter,
+  bigintMapResultConverter,
 } from './NiceConverters.js';
 import { Rng } from './RngForTesting.js';
+import type { ChargeFailure } from './Errors.js';
 
 {% macro struct_type(struct) %}
     {%- if struct.is_tuple -%}

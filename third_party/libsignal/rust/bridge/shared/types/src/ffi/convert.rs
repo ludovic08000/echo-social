@@ -3,40 +3,46 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_uchar};
 use std::fmt::Display;
+use std::hash::BuildHasher;
 use std::num::{NonZeroU64, ParseIntError};
 use std::ops::Deref;
 
 use itertools::Itertools as _;
 use libsignal_account_keys::{AccountEntropyPool, InvalidAccountEntropyPool};
-use libsignal_net_chat::api::keys::DeviceSpecifier;
 use libsignal_net_chat::api::registration::PushToken;
 use libsignal_net_chat::api::{ChallengeOption, UploadForm};
+use libsignal_net_chat::grpc::keys::{DeviceSpecifier, PreKeysResponse};
 use libsignal_net_chat::stream_util::BulkPolledStreamTerminationReason;
 use paste::paste;
 use uuid::Uuid;
-use zkgroup::ZkGroupDeserializationFailure;
 use zkgroup::groups::GroupSendFullToken;
+use zkgroup::profiles::ProfileKeyVersion;
+use zkgroup::{PROFILE_KEY_VERSION_ENCODED_LEN, ZkGroupDeserializationFailure};
 
 use super::*;
 use crate::crypto::RandomNumberGenerator;
 use crate::ffi;
-use crate::io::{InputStream, SyncInputStream};
+use crate::ffi::FfiInputStreamStruct;
+use crate::io::{FfiSyncInputStreamStruct, InputStream, SyncInputStream};
 use crate::net::chat::{
-    ChatListener, FfiChatListenerStruct, FfiProvisioningListenerStruct, PreKeysResponse,
-    ProvisioningListener,
+    ChatListener, FfiChatListenerStruct, FfiProvisioningListenerStruct, ProvisioningListener,
+    ReceiptLevelHashMap,
 };
 use crate::net::registration::{
     ConnectChatBridge, RegistrationCreateSessionRequest, RegistrationPushToken,
 };
+use crate::protocol::StrictPreKeyId;
 use crate::protocol::storage::{
     FfiIdentityKeyStoreStruct, FfiKyberPreKeyStoreStruct, FfiPreKeyStoreStruct,
     FfiSenderKeyStoreStruct, FfiSessionStoreStruct, FfiSignedPreKeyStoreStruct,
 };
 use crate::support::{
-    AsType, BridgeHandleRef, BridgeVec, BridgedCallbacks, FixedLengthBincodeSerializable,
-    IllegalArgumentError, Serialized, extend_lifetime,
+    Array, AsType, BridgeHandleRef, BridgeVec, BridgedCallbacks, DisplayIntLabel,
+    FixedLengthBincodeSerializable, IllegalArgumentError, Serialized, U31, U53, U63,
+    extend_lifetime,
 };
 
 #[cfg(feature = "metadata")]
@@ -66,7 +72,7 @@ macro_rules! nice_identity_arg_converter {
             fn register_swift_arg_converter(_ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
                 SwiftArgConverter {
                     nice_type: $swift.into(),
-                    converter_type: format!("IdentityConverter<{}>", $swift),
+                    converter_type: format!("IdentityArgConverter<{}>", $swift),
                 }
             }
         }
@@ -81,7 +87,7 @@ macro_rules! nice_identity_result_converter {
             ) -> SwiftReturnConverter {
                 SwiftReturnConverter {
                     nice_type: $swift.into(),
-                    converter_type: format!("IdentityConverter<{}>", $swift),
+                    converter_type: format!("IdentityResultConverter<{}>", $swift),
                 }
             }
         }
@@ -219,8 +225,6 @@ impl CallbackResultTypeInfo for () {
 /// #     Ok(())
 /// # }
 /// ```
-///
-/// Implementers should also see the `ffi_result_type` macro in `convert.rs`.
 pub trait ResultTypeInfo: Sized {
     /// The FFI form of the result (e.g. `std::ffi::c_uchar`).
     type ResultType: IsCType;
@@ -308,13 +312,13 @@ impl NiceArgConverter for Vec<u8> {
     }
 }
 
-impl ArgTypeInfoBase for Vec<&'_ [u8]> {
+impl ArgTypeInfoBase for &'_ [&'_ [u8]] {
     type ArgType = BorrowedSliceOf<BorrowedSliceOf<u8>>;
 }
-impl<'a> ArgTypeInfo<'a> for Vec<&'a [u8]> {
+impl<'a> ArgTypeInfo<'a> for &'a [&'a [u8]] {
     type StoredType = Vec<&'a [u8]>;
 
-    fn borrow(foreign: Self::ArgType) -> SignalFfiResult<Self> {
+    fn borrow(foreign: Self::ArgType) -> SignalFfiResult<Self::StoredType> {
         let slices = unsafe { foreign.as_slice()? };
         slices
             .iter()
@@ -335,7 +339,7 @@ impl<'a> ArgTypeInfo<'a> for Vec<&'a [u8]> {
     }
 
     fn load_from(stored: &'a mut Self::StoredType) -> Self {
-        std::mem::take(stored)
+        stored
     }
 }
 
@@ -378,27 +382,12 @@ impl<T: NiceArgConverter + ArgTypeInfo<'static>> NiceArgConverter for BridgeVec<
     fn register_swift_arg_converter(ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
         let t = T::register_swift_arg_converter(ctx);
         let borrowed_slice = <BorrowedSliceOf<T::ArgType> as IsCType>::register_c_type(ctx);
-        let borrowed_slice = &borrowed_slice.type_name;
-        let borrowed_slice_cons = format!(
-            "FfiBorrowedSliceConstructor_{borrowed_slice}_{}",
-            t.converter_type
-                .chars()
-                .filter(|x| x.is_alphanumeric() || *x == '_')
-                .join("")
-        );
-        crate::metadata::insert_checked(
-            &mut ctx.ffi_borrowed_slice_cons,
-            borrowed_slice_cons.clone(),
-            FfiBorrowedSliceConstructor {
-                converter_type: t.converter_type.clone(),
-                borrowed_slice: borrowed_slice.clone(),
-            },
-        );
         SwiftArgConverter {
             nice_type: format!("[{}]", t.nice_type),
             converter_type: format!(
-                "ArrayArgConverter<{}, {borrowed_slice_cons}>",
-                t.converter_type
+                "ArrayArgConverter<{}, {}>",
+                t.converter_type,
+                borrowed_slice.swift_name(),
             ),
         }
     }
@@ -462,26 +451,14 @@ impl<T: ResultTypeInfo> ResultTypeInfo for BridgeVec<T> {
 impl<T: NiceResultConverter + ResultTypeInfo> NiceResultConverter for BridgeVec<T> {
     fn register_swift_result_converter(ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
         let t = T::register_swift_result_converter(ctx);
-        let mangled = <OwnedBufferOfMaxAligned<T::ResultType> as IsCType>::register_c_type(ctx);
-        let mangled = &mangled.type_name;
-        let proj = format!(
-            "FfiOwnedBufferOfMaxAlignedProject_{mangled}_{}",
-            t.converter_type
-                .chars()
-                .filter(|x| x.is_alphanumeric() || *x == '_')
-                .join("")
-        );
-        crate::metadata::insert_checked(
-            &mut ctx.ffi_owned_buffer_of_max_aligned_project,
-            proj.clone(),
-            FfiOwnedBufferOfMaxAlignedProject {
-                converter_type: t.converter_type.clone(),
-                buffer_type: mangled.clone(),
-            },
-        );
+        let buffer = <OwnedBufferOfMaxAligned<T::ResultType> as IsCType>::register_c_type(ctx);
         SwiftReturnConverter {
             nice_type: format!("[{}]", t.nice_type),
-            converter_type: format!("ArrayReturnConverter<{}, {proj}>", t.converter_type),
+            converter_type: format!(
+                "ArrayReturnConverter<{}, {}>",
+                t.converter_type,
+                buffer.swift_name()
+            ),
         }
     }
 }
@@ -559,6 +536,15 @@ impl SimpleArgTypeInfo for Option<String> {
         }
     }
 }
+#[cfg(feature = "metadata")]
+impl NiceArgConverter for Option<String> {
+    fn register_swift_arg_converter(_ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        SwiftArgConverter {
+            nice_type: "String?".to_string(),
+            converter_type: "OptionalStringConverter".to_string(),
+        }
+    }
+}
 
 impl SimpleArgTypeInfo for uuid::Uuid {
     type ArgType = super::Uuid;
@@ -595,18 +581,36 @@ impl NiceResultConverter for uuid::Uuid {
     }
 }
 
-impl ResultTypeInfo for Option<uuid::Uuid> {
-    type ResultType = OptionalUuid;
-    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
-        if let Some(uuid) = self {
-            Ok(OptionalUuid {
-                present: true,
-                bytes: *uuid.as_bytes(),
-            })
-        } else {
-            Ok(OptionalUuid::default())
+/// Implements the nice converters for `ServiceId` and its narrower forms, which all cross the
+/// bridge as Service-Id-FixedWidthBinary. `$swift` is the Swift type the app sees; its converter is
+/// hand-written in NiceBridgingUtils.swift as `<$swift>Converter`.
+macro_rules! nice_service_id_arg_converter {
+    ($typ:ty, $swift:expr) => {
+        #[cfg(feature = "metadata")]
+        impl NiceArgConverter for $typ {
+            fn register_swift_arg_converter(_ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+                SwiftArgConverter {
+                    nice_type: $swift.into(),
+                    converter_type: format!("{}Converter", $swift),
+                }
+            }
         }
-    }
+    };
+}
+macro_rules! nice_service_id_result_converter {
+    ($typ:ty, $swift:expr) => {
+        #[cfg(feature = "metadata")]
+        impl NiceResultConverter for $typ {
+            fn register_swift_result_converter(
+                _ctx: &mut SwiftMetadataContext,
+            ) -> SwiftReturnConverter {
+                SwiftReturnConverter {
+                    nice_type: $swift.into(),
+                    converter_type: format!("{}Converter", $swift),
+                }
+            }
+        }
+    };
 }
 
 impl SimpleArgTypeInfo for libsignal_protocol::ServiceId {
@@ -624,15 +628,7 @@ impl SimpleArgTypeInfo for libsignal_protocol::ServiceId {
         }
     }
 }
-#[cfg(feature = "metadata")]
-impl NiceArgConverter for ServiceId {
-    fn register_swift_arg_converter(_ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
-        SwiftArgConverter {
-            nice_type: "ServiceId".to_string(),
-            converter_type: "ServiceIdConverter".to_string(),
-        }
-    }
-}
+nice_service_id_arg_converter!(ServiceId, "ServiceId");
 
 impl ResultTypeInfo for libsignal_protocol::ServiceId {
     type ResultType = libsignal_protocol::ServiceIdFixedWidthBinaryBytes;
@@ -640,15 +636,7 @@ impl ResultTypeInfo for libsignal_protocol::ServiceId {
         Ok(self.service_id_fixed_width_binary())
     }
 }
-#[cfg(feature = "metadata")]
-impl NiceResultConverter for ServiceId {
-    fn register_swift_result_converter(_ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
-        SwiftReturnConverter {
-            nice_type: "ServiceId".to_string(),
-            converter_type: "ServiceIdConverter".to_string(),
-        }
-    }
-}
+nice_service_id_result_converter!(ServiceId, "ServiceId");
 
 impl SimpleArgTypeInfo for libsignal_protocol::Aci {
     type ArgType = <libsignal_protocol::ServiceId as SimpleArgTypeInfo>::ArgType;
@@ -658,6 +646,7 @@ impl SimpleArgTypeInfo for libsignal_protocol::Aci {
             .map_err(|_| IllegalArgumentError::new("not an ACI").into())
     }
 }
+nice_service_id_arg_converter!(Aci, "Aci");
 
 impl ResultTypeInfo for libsignal_protocol::Aci {
     type ResultType = libsignal_protocol::ServiceIdFixedWidthBinaryBytes;
@@ -665,6 +654,7 @@ impl ResultTypeInfo for libsignal_protocol::Aci {
         libsignal_protocol::ServiceId::from(self).convert_into()
     }
 }
+nice_service_id_result_converter!(Aci, "Aci");
 
 impl SimpleArgTypeInfo for libsignal_protocol::Pni {
     type ArgType = <libsignal_protocol::ServiceId as SimpleArgTypeInfo>::ArgType;
@@ -674,6 +664,14 @@ impl SimpleArgTypeInfo for libsignal_protocol::Pni {
             .map_err(|_| IllegalArgumentError::new("not a PNI").into())
     }
 }
+
+impl ResultTypeInfo for libsignal_protocol::Pni {
+    type ResultType = libsignal_protocol::ServiceIdFixedWidthBinaryBytes;
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        libsignal_protocol::ServiceId::from(self).convert_into()
+    }
+}
+nice_service_id_result_converter!(Pni, "Pni");
 
 fn parse_e164(s: &str) -> SignalFfiResult<libsignal_core::E164> {
     let parsed = s
@@ -710,6 +708,27 @@ impl SimpleArgTypeInfo for AccountEntropyPool {
     }
 }
 
+impl<T> SimpleArgTypeInfo for StrictPreKeyId<T>
+where
+    T: From<u32>,
+{
+    type ArgType = u32;
+
+    fn convert_from(foreign: Self::ArgType) -> SignalFfiResult<Self> {
+        StrictPreKeyId::try_from(foreign)
+            .map_err(|e| IllegalArgumentError::new(e.to_string()).into())
+    }
+}
+#[cfg(feature = "metadata")]
+impl<T> NiceArgConverter for StrictPreKeyId<T>
+where
+    T: From<u32>,
+{
+    fn register_swift_arg_converter(ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        u32::register_swift_arg_converter(ctx)
+    }
+}
+
 impl SimpleArgTypeInfo for libsignal_net_chat::api::messages::MultiRecipientSendAuthorization {
     type ArgType = BorrowedSliceOf<c_uchar>;
 
@@ -730,16 +749,15 @@ impl SimpleArgTypeInfo for libsignal_net_chat::api::messages::MultiRecipientSend
 }
 
 macro_rules! zkgroup_serialize_type {
-    ($ty:ty, $swift_ty:expr) => {
+    ($ty:ty, $deser:expr, $swift_ty:expr) => {
         impl SimpleArgTypeInfo for $ty {
             type ArgType = BorrowedSliceOf<c_uchar>;
 
             fn convert_from(foreign: Self::ArgType) -> SignalFfiResult<Self> {
                 let slice = unsafe { foreign.as_slice()? };
-                let token =
-                    zkgroup::deserialize(slice).map_err(|_: ZkGroupDeserializationFailure| {
-                        IllegalArgumentError::new(concat!("bad ", stringify!($ty)))
-                    })?;
+                let token = ($deser)(slice).map_err(|_: ZkGroupDeserializationFailure| {
+                    IllegalArgumentError::new(concat!("bad ", stringify!($ty)))
+                })?;
                 Ok(token)
             }
         }
@@ -752,6 +770,26 @@ macro_rules! zkgroup_serialize_type {
                 }
             }
         }
+        impl ResultTypeInfo for $ty {
+            type ResultType = <Vec<u8> as ResultTypeInfo>::ResultType;
+            fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+                zkgroup::serialize(&self).convert_into()
+            }
+        }
+        #[cfg(feature = "metadata")]
+        impl NiceResultConverter for $ty {
+            fn register_swift_result_converter(
+                _ctx: &mut SwiftMetadataContext,
+            ) -> SwiftReturnConverter {
+                SwiftReturnConverter {
+                    nice_type: $swift_ty.to_string(),
+                    converter_type: format!("ByteArrayConverter<{}>", $swift_ty),
+                }
+            }
+        }
+    };
+    ($ty:ty, $swift_ty:expr) => {
+        zkgroup_serialize_type!($ty, zkgroup::deserialize, $swift_ty);
     };
 }
 zkgroup_serialize_type!(GroupSendFullToken, "GroupSendFullToken");
@@ -761,8 +799,76 @@ zkgroup_serialize_type!(
 );
 zkgroup_serialize_type!(
     zkgroup::generic_server_params::GenericServerPublicParams,
+    TryFrom::try_from,
     "GenericServerPublicParams"
 );
+zkgroup_serialize_type!(zkgroup::receipts::ReceiptCredential, "ReceiptCredential");
+zkgroup_serialize_type!(
+    zkgroup::receipts::ReceiptCredentialRequestContext,
+    "ReceiptCredentialRequestContext"
+);
+zkgroup_serialize_type!(
+    zkgroup::receipts::ReceiptCredentialPresentation,
+    "ReceiptCredentialPresentation"
+);
+zkgroup_serialize_type!(
+    zkgroup::donations::DonationPermitRequestContext,
+    "DonationPermitRequestContext"
+);
+zkgroup_serialize_type!(zkgroup::donations::DonationPermit, "DonationPermit");
+zkgroup_serialize_type!(
+    zkgroup::zk_credential_key::ZkCredentialPublicKey,
+    "ZkCredentialPublicKey"
+);
+zkgroup_serialize_type!(
+    zkgroup::zk_credential_key::ZkCredentialKeyPair,
+    "ZkCredentialKeyPair"
+);
+zkgroup_serialize_type!(
+    zkgroup::avatars::AvatarUploadCredentialPresentation,
+    "AvatarUploadCredentialPresentation"
+);
+zkgroup_serialize_type!(zkgroup::profiles::ProfileKey, "ProfileKey");
+zkgroup_serialize_type!(
+    zkgroup::avatars::AvatarUploadCredential,
+    "AvatarUploadCredential"
+);
+
+impl SimpleArgTypeInfo for ProfileKeyVersion {
+    type ArgType = <[u8; PROFILE_KEY_VERSION_ENCODED_LEN] as SimpleArgTypeInfo>::ArgType;
+
+    fn convert_from(foreign: Self::ArgType) -> SignalFfiResult<Self> {
+        let raw =
+            <[u8; PROFILE_KEY_VERSION_ENCODED_LEN] as SimpleArgTypeInfo>::convert_from(foreign)?;
+        Ok(ProfileKeyVersion::from_hex_bytes(&raw)
+            .map_err(|_| IllegalArgumentError::new("ProfileKeyVersion invalid hex bytes"))?)
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceArgConverter for ProfileKeyVersion {
+    fn register_swift_arg_converter(_ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        SwiftArgConverter {
+            nice_type: "ProfileKeyVersion".into(),
+            converter_type: "ProfileKeyVersionArgConverter".into(),
+        }
+    }
+}
+impl ResultTypeInfo for ProfileKeyVersion {
+    type ResultType = <[u8; PROFILE_KEY_VERSION_ENCODED_LEN] as ResultTypeInfo>::ResultType;
+
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        self.hex_bytes().convert_into()
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for ProfileKeyVersion {
+    fn register_swift_result_converter(_ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        SwiftReturnConverter {
+            nice_type: "ProfileKeyVersion".into(),
+            converter_type: "ProfileKeyVersionReturnConverter".into(),
+        }
+    }
+}
 
 impl SimpleArgTypeInfo for Box<[u8]> {
     type ArgType = BorrowedSliceOf<c_uchar>;
@@ -772,6 +878,12 @@ impl SimpleArgTypeInfo for Box<[u8]> {
         Ok(slice.into())
     }
 }
+#[cfg(feature = "metadata")]
+impl NiceArgConverter for Box<[u8]> {
+    fn register_swift_arg_converter(ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        <&[u8]>::register_swift_arg_converter(ctx)
+    }
+}
 
 impl SimpleArgTypeInfo for Box<[u32]> {
     type ArgType = BorrowedSliceOf<u32>;
@@ -779,6 +891,39 @@ impl SimpleArgTypeInfo for Box<[u32]> {
     fn convert_from(foreign: Self::ArgType) -> SignalFfiResult<Self> {
         let slice = unsafe { foreign.as_slice()? };
         Ok(slice.into())
+    }
+}
+
+impl<T> SimpleArgTypeInfo for Vec<StrictPreKeyId<T>>
+where
+    T: From<u32>,
+{
+    type ArgType = BorrowedSliceOf<u32>;
+
+    fn convert_from(foreign: Self::ArgType) -> SignalFfiResult<Self> {
+        let slice = unsafe { foreign.as_slice()? };
+        slice
+            .iter()
+            .copied()
+            .map(StrictPreKeyId::try_from)
+            .try_collect()
+            .map_err(|e| IllegalArgumentError::new(e.to_string()).into())
+    }
+}
+#[cfg(feature = "metadata")]
+impl<T> NiceArgConverter for Vec<StrictPreKeyId<T>>
+where
+    T: From<u32>,
+{
+    fn register_swift_arg_converter(ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        let borrowed_slice = <BorrowedSliceOf<u32> as IsCType>::register_c_type(ctx);
+        SwiftArgConverter {
+            nice_type: "[UInt32]".to_string(),
+            converter_type: format!(
+                "ArrayArgConverter<IdentityArgConverter, {}>",
+                borrowed_slice.swift_name()
+            ),
+        }
     }
 }
 
@@ -822,6 +967,28 @@ impl<const LEN: usize> SimpleArgTypeInfo for Option<&'_ [u8; LEN]> {
     }
 }
 
+impl<const LEN: usize> SimpleArgTypeInfo for Option<[u8; LEN]> {
+    type ArgType = *const [u8; LEN];
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    fn convert_from(arg: Self::ArgType) -> SignalFfiResult<Self> {
+        Ok(unsafe { arg.as_ref() }.copied())
+    }
+}
+
+#[cfg(feature = "metadata")]
+impl<const LEN: usize> NiceArgConverter for Option<[u8; LEN]> {
+    fn register_swift_arg_converter(ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        ctx.fixed_byte_array_lengths.insert(LEN);
+        SwiftArgConverter {
+            nice_type: "Data?".to_string(),
+            converter_type: format!(
+                "OptionalFixedByteArrayConverter<{}>",
+                names::fixed_byte_array_helper(LEN)
+            ),
+        }
+    }
+}
+
 impl<const LEN: usize> ResultTypeInfo for [u8; LEN] {
     type ResultType = [u8; LEN];
     fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
@@ -839,6 +1006,30 @@ impl<const LEN: usize> NiceResultConverter for [u8; LEN] {
                 "FixedByteArrayConverter<{}>",
                 names::fixed_byte_array_helper(LEN)
             ),
+        }
+    }
+}
+
+impl<const LEN: usize> ResultTypeInfo for Option<[u8; LEN]> {
+    type ResultType = OptionalOf<<[u8; LEN] as ResultTypeInfo>::ResultType>;
+
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        Ok(if let Some(x) = self {
+            OptionalOf::some(x.convert_into()?)
+        } else {
+            OptionalOf::NONE
+        })
+    }
+}
+#[cfg(feature = "metadata")]
+impl<const LEN: usize> NiceResultConverter for Option<[u8; LEN]> {
+    fn register_swift_result_converter(ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        let opt = OptionalOf::<<[u8; LEN] as ResultTypeInfo>::ResultType>::register_c_type(ctx);
+        let opt = opt.swift_name();
+        let ty = <[u8; LEN] as NiceResultConverter>::register_swift_result_converter(ctx);
+        SwiftReturnConverter {
+            nice_type: format!("{}?", ty.nice_type),
+            converter_type: format!("OptionalReturnConverter<{}, {opt}>", ty.converter_type),
         }
     }
 }
@@ -1072,6 +1263,15 @@ impl SimpleArgTypeInfo for DeviceSpecifier {
         }
     }
 }
+#[cfg(feature = "metadata")]
+impl NiceArgConverter for DeviceSpecifier {
+    fn register_swift_arg_converter(_ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        SwiftArgConverter {
+            nice_type: "DeviceSpecifier".to_owned(),
+            converter_type: "DeviceSpecifierConverter".to_owned(),
+        }
+    }
+}
 
 impl<T: ResultTypeInfo, E> ResultTypeInfo for Result<T, E>
 where
@@ -1160,6 +1360,40 @@ impl<T> NiceResultConverter for Option<BulkPolledStreamTerminationReason<T>> {
         SwiftReturnConverter {
             nice_type: "BulkPolledStreamTermination?".to_string(),
             converter_type: "BulkPolledStreamTerminationConverter".to_string(),
+        }
+    }
+}
+
+/// A low-level three-state enum: 0 (fingerprint matched), `MAP_FAILED` (account not found), or a
+/// valid pointer (new key).
+///
+/// `MAP_FAILED` was chosen because it's an existing C pointer sentinel value, even though it won't
+/// be aligned to match `PublicKey`. This is fine as long as we don't try to load from it
+/// (which wouldn't work anyway) or convert it to a reference.
+#[repr(C)]
+#[derive(IsCType)]
+pub struct FfiIdentityKeyOutcome {
+    raw: *mut PublicKey,
+}
+
+impl ResultTypeInfo for libsignal_net_chat::grpc::keys::IdentityKeyOutcome {
+    type ResultType = FfiIdentityKeyOutcome;
+
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        let raw = match self {
+            Self::NewKey(key) => key.convert_into()?.into_inner(),
+            Self::AccountNotFound => MAP_FAILED.cast(),
+            Self::Matched => std::ptr::null_mut(),
+        };
+        Ok(FfiIdentityKeyOutcome { raw })
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for libsignal_net_chat::grpc::keys::IdentityKeyOutcome {
+    fn register_swift_result_converter(_ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        SwiftReturnConverter {
+            nice_type: "CheckIdentityKeysItem.Outcome".to_string(),
+            converter_type: "CheckIdentityKeysItem.Outcome.Converter".to_string(),
         }
     }
 }
@@ -1257,6 +1491,21 @@ impl NiceResultConverter for Vec<u8> {
     }
 }
 
+// Array<UInt64> is the correct choice for this type, so we can use BridgeVec's implementation.
+// (Note U53 is exported as UInt64.)
+impl ResultTypeInfo for Vec<U53> {
+    type ResultType = <BridgeVec<U53> as ResultTypeInfo>::ResultType;
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        BridgeVec::<U53>::from(self).convert_into()
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for Vec<U53> {
+    fn register_swift_result_converter(ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        BridgeVec::<U53>::register_swift_result_converter(ctx)
+    }
+}
+
 impl ResultTypeInfo for bytes::Bytes {
     type ResultType = OwnedBufferOf<std::ffi::c_uchar>;
     fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
@@ -1305,6 +1554,23 @@ impl ResultTypeInfo for Option<u64> {
     }
 }
 
+/// Uses a compact u32 representation for the bridge, but the nice type goes back to a boxed `UInt32?`.
+impl ResultTypeInfo for Option<U31> {
+    type ResultType = u32;
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        self.map_or(u32::MAX, u32::from).convert_into()
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for Option<U31> {
+    fn register_swift_result_converter(_ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        SwiftReturnConverter {
+            nice_type: "UInt32?".to_string(),
+            converter_type: "NonHighBitConverter<UInt32>".to_string(),
+        }
+    }
+}
+
 impl SimpleArgTypeInfo for crate::protocol::Timestamp {
     type ArgType = u64;
     fn convert_from(foreign: Self::ArgType) -> SignalFfiResult<Self> {
@@ -1332,7 +1598,7 @@ impl NiceArgConverter for RandomNumberGenerator {
     fn register_swift_arg_converter(_ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
         SwiftArgConverter {
             nice_type: "Int64".to_owned(),
-            converter_type: "IdentityConverter".to_owned(),
+            converter_type: "IdentityArgConverter".to_owned(),
         }
     }
 }
@@ -1555,6 +1821,7 @@ impl<'a> ArgTypeInfo<'a> for &'a SignalFfiError {
         unsafe { stored.as_ref() }.expect("non-null checked above")
     }
 }
+nice_identity_arg_converter!(&'_ SignalFfiError, "SignalFfiErrorRef?");
 
 impl<T: BridgeHandle> ResultTypeInfo for T {
     type ResultType = MutPointer<T>;
@@ -1594,7 +1861,25 @@ where
     }
 }
 
-impl<T, P> SimpleArgTypeInfo for AsType<T, P>
+#[cfg(feature = "metadata")]
+impl<T> NiceArgConverter for Serialized<T>
+where
+    T: FixedLengthBincodeSerializable,
+{
+    fn register_swift_arg_converter(ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        ctx.fixed_byte_array_lengths.insert(T::Array::LEN);
+        let name = T::name();
+        SwiftArgConverter {
+            converter_type: format!(
+                "FixedLengthSerializedConverter<{name}, {}>",
+                names::fixed_byte_array_helper(T::Array::LEN)
+            ),
+            nice_type: name,
+        }
+    }
+}
+
+impl<T, P, const LABEL: u128> SimpleArgTypeInfo for AsType<T, P, LABEL>
 where
     P: TryInto<T, Error: Display> + SimpleArgTypeInfo,
 {
@@ -1604,10 +1889,80 @@ where
         let p = P::convert_from(foreign)?;
         p.try_into()
             .map_err(|e| {
-                IllegalArgumentError::new(format!("invalid {}: {e}", std::any::type_name::<T>()))
-                    .into()
+                IllegalArgumentError::new(format!(
+                    "invalid {} {}: {e}",
+                    std::any::type_name::<T>(),
+                    DisplayIntLabel(LABEL),
+                ))
+                .into()
             })
             .map(AsType::from)
+    }
+}
+
+// Note that we do *not* have a blanket NiceArgConverter impl for AsType;
+// the nice form of each type is going to be different.
+#[cfg(feature = "metadata")]
+impl<const LABEL: u128> NiceArgConverter for AsType<ServiceIdKind, u8, LABEL> {
+    fn register_swift_arg_converter(_ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        SwiftArgConverter {
+            nice_type: "ServiceIdKind".to_owned(),
+            converter_type: "ServiceIdKindConverter".to_owned(),
+        }
+    }
+}
+
+#[cfg(feature = "metadata")]
+impl<const LABEL: u128> NiceArgConverter
+    for AsType<libsignal_provisioning::ProvisioningType, u8, LABEL>
+{
+    fn register_swift_arg_converter(_ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        SwiftArgConverter {
+            nice_type: "ProvisioningType".to_owned(),
+            converter_type: "ProvisioningTypeConverter".to_owned(),
+        }
+    }
+}
+
+impl<T, P, const LABEL: u128> ResultTypeInfo for AsType<T, P, LABEL>
+where
+    P: TryFrom<T, Error: Display> + ResultTypeInfo,
+{
+    type ResultType = P::ResultType;
+
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        P::try_from(self.into_inner())
+            .unwrap_or_else(|e| {
+                // If we get here, libsignal is at fault for trying to use 'P' to pass values of type 'T'.
+                panic!(
+                    "unable to convert {} {} to {}: {e}",
+                    std::any::type_name::<T>(),
+                    DisplayIntLabel(LABEL),
+                    std::any::type_name::<P>(),
+                )
+            })
+            .convert_into()
+    }
+}
+
+// Note that we do *not* have a blanket NiceResultConverter impl for AsType;
+// the nice form of each type is going to be different.
+#[cfg(feature = "metadata")]
+impl<const LABEL: u128> NiceResultConverter for AsType<u32, i32, LABEL> {
+    fn register_swift_result_converter(_ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        SwiftReturnConverter {
+            nice_type: "Int32".into(),
+            converter_type: "IdentityResultConverter<Int32>".into(),
+        }
+    }
+}
+#[cfg(feature = "metadata")]
+impl<const LABEL: u128> NiceResultConverter for AsType<u64, i64, LABEL> {
+    fn register_swift_result_converter(_ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        SwiftReturnConverter {
+            nice_type: "Int64".into(),
+            converter_type: "IdentityResultConverter<Int64>".into(),
+        }
     }
 }
 
@@ -1620,6 +1975,23 @@ where
     fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
         let result = zkgroup::serialize(self.deref());
         Ok(result.as_slice().try_into().expect("wrong serialized size"))
+    }
+}
+#[cfg(feature = "metadata")]
+impl<T> NiceResultConverter for Serialized<T>
+where
+    T: FixedLengthBincodeSerializable,
+{
+    fn register_swift_result_converter(ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        ctx.fixed_byte_array_lengths.insert(T::Array::LEN);
+        let name = T::name();
+        SwiftReturnConverter {
+            converter_type: format!(
+                "FixedLengthSerializedConverter<{name}, {}>",
+                names::fixed_byte_array_helper(T::Array::LEN)
+            ),
+            nice_type: name,
+        }
     }
 }
 
@@ -1657,6 +2029,147 @@ impl NiceResultConverter for () {
     }
 }
 
+impl<T: ArgTypeInfoBase, S> ArgTypeInfoBase for HashMap<String, T, S> {
+    type ArgType = <BridgeVec<(String, T)> as ArgTypeInfoBase>::ArgType;
+}
+impl<'storage, T: ArgTypeInfo<'storage>, S: BuildHasher + Default> ArgTypeInfo<'storage>
+    for HashMap<String, T, S>
+{
+    type StoredType = <BridgeVec<(String, T)> as ArgTypeInfo<'storage>>::StoredType;
+
+    fn borrow(foreign: Self::ArgType) -> SignalFfiResult<Self::StoredType> {
+        <BridgeVec<(String, T)> as ArgTypeInfo<'storage>>::borrow(foreign)
+    }
+
+    fn load_from(stored: &'storage mut Self::StoredType) -> Self {
+        stored
+            .iter_mut()
+            .map(|(k, v)| (k.take().expect("only tooken once"), T::load_from(v)))
+            .collect()
+    }
+}
+
+#[cfg(feature = "metadata")]
+impl<T: NiceArgConverter + ArgTypeInfoBase, S> NiceArgConverter for HashMap<String, T, S> {
+    fn register_swift_arg_converter(ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        let t = T::register_swift_arg_converter(ctx);
+        let pair_type =
+            <PairOf<<String as ArgTypeInfoBase>::ArgType, T::ArgType> as IsCType>::register_c_type(
+                ctx,
+            );
+        let slice_type = <BorrowedSliceOf<PairOf<<String as ArgTypeInfoBase>::ArgType, T::ArgType>> as IsCType>::register_c_type(ctx);
+        SwiftArgConverter {
+            nice_type: format!("[String:{}]", t.nice_type),
+            converter_type: format!(
+                "StringMapArgConverter<{}, {}, {}>",
+                t.converter_type,
+                slice_type.swift_name(),
+                pair_type.swift_name(),
+            ),
+        }
+    }
+}
+
+impl<T: ResultTypeInfo, S> ResultTypeInfo for HashMap<String, T, S> {
+    type ResultType = <BridgeVec<(String, T)> as ResultTypeInfo>::ResultType;
+
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        // TODO: we could avoid the intermediate copy into a Vec<>. Not worth it at this time.
+        BridgeVec(self.into_iter().collect()).convert_into()
+    }
+}
+
+#[cfg(feature = "metadata")]
+impl<T: NiceResultConverter + ResultTypeInfo, S> NiceResultConverter for HashMap<String, T, S> {
+    fn register_swift_result_converter(ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        let t = T::register_swift_result_converter(ctx);
+        let pair_type =
+            <PairOf<<String as ResultTypeInfo>::ResultType, T::ResultType> as IsCType>::register_c_type(
+                ctx,
+            );
+        let buffer_type = <OwnedBufferOfMaxAligned<
+            PairOf<<String as ResultTypeInfo>::ResultType, T::ResultType>,
+        > as IsCType>::register_c_type(ctx);
+        SwiftReturnConverter {
+            nice_type: format!("[String:{}]", t.nice_type),
+            converter_type: format!(
+                "StringMapReturnConverter<{}, {}, {}>",
+                t.converter_type,
+                buffer_type.swift_name(),
+                pair_type.swift_name(),
+            ),
+        }
+    }
+}
+
+impl<T: ResultTypeInfo> ResultTypeInfo for ReceiptLevelHashMap<T> {
+    type ResultType = <BridgeVec<(u64, T)> as ResultTypeInfo>::ResultType;
+
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        // TODO: we could avoid the intermediate copy into a Vec<>. Not worth it at this time.
+        BridgeVec(self.into_iter().collect()).convert_into()
+    }
+}
+
+#[cfg(feature = "metadata")]
+impl<T: NiceResultConverter + ResultTypeInfo> NiceResultConverter for ReceiptLevelHashMap<T> {
+    fn register_swift_result_converter(ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        let t = T::register_swift_result_converter(ctx);
+        let pair_type =
+            <PairOf<<u64 as ResultTypeInfo>::ResultType, T::ResultType> as IsCType>::register_c_type(
+                ctx,
+            );
+        let buffer_type = <OwnedBufferOfMaxAligned<
+            PairOf<<u64 as ResultTypeInfo>::ResultType, T::ResultType>,
+        > as IsCType>::register_c_type(ctx);
+        SwiftReturnConverter {
+            nice_type: format!("[UInt64:{}]", t.nice_type),
+            converter_type: format!(
+                "IntMapReturnConverter<{}, {}, {}>",
+                t.converter_type,
+                buffer_type.swift_name(),
+                pair_type.swift_name(),
+            ),
+        }
+    }
+}
+
+impl<A: ArgTypeInfoBase, B: ArgTypeInfoBase> ArgTypeInfoBase for (A, B) {
+    type ArgType = PairOf<A::ArgType, B::ArgType>;
+}
+impl<'storage, A: ArgTypeInfo<'storage>, B: ArgTypeInfo<'storage>> ArgTypeInfo<'storage>
+    for (A, B)
+{
+    type StoredType = (A::StoredType, B::StoredType);
+
+    fn borrow(foreign: Self::ArgType) -> SignalFfiResult<Self::StoredType> {
+        // NOTE: this can leak memory if the first conversion fails.
+        Ok((A::borrow(foreign.first)?, B::borrow(foreign.second)?))
+    }
+
+    fn load_from(stored: &'storage mut Self::StoredType) -> Self {
+        (A::load_from(&mut stored.0), B::load_from(&mut stored.1))
+    }
+}
+#[cfg(feature = "metadata")]
+impl<A: NiceArgConverter + ArgTypeInfoBase, B: NiceArgConverter + ArgTypeInfoBase> NiceArgConverter
+    for (A, B)
+{
+    fn register_swift_arg_converter(ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        let a = A::register_swift_arg_converter(ctx);
+        let b = B::register_swift_arg_converter(ctx);
+        SwiftArgConverter {
+            nice_type: format!("({}, {})", a.nice_type, b.nice_type),
+            converter_type: format!(
+                "PairOfArgConverter<{}, {}, {}>",
+                a.converter_type,
+                b.converter_type,
+                PairOf::<A::ArgType, B::ArgType>::register_c_type(ctx).swift_name(),
+            ),
+        }
+    }
+}
+
 impl<A: ResultTypeInfo, B: ResultTypeInfo> ResultTypeInfo for (A, B) {
     type ResultType = PairOf<A::ResultType, B::ResultType>;
 
@@ -1687,23 +2200,45 @@ impl<A: NiceResultConverter + ResultTypeInfo, B: NiceResultConverter + ResultTyp
     }
 }
 
-impl<A: ResultTypeInfo, B: ResultTypeInfo> ResultTypeInfo for Option<(A, B)>
-where
-    A::ResultType: Default,
-    B::ResultType: Default,
-{
-    type ResultType = OptionalPairOf<A::ResultType, B::ResultType>;
+impl<A: ResultTypeInfo, B: ResultTypeInfo> ResultTypeInfo for Vec<(A, B)> {
+    type ResultType = <BridgeVec<(A, B)> as ResultTypeInfo>::ResultType;
 
     fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
-        let Some(value) = self else {
-            return Ok(OptionalPairOf::default());
-        };
-        Ok(OptionalPairOf {
-            present: true,
-            first: value.0.convert_into()?,
-            // TODO: if self.1.convert_into() fails, we may leak memory
-            second: value.1.convert_into()?,
-        })
+        BridgeVec(self).convert_into()
+    }
+}
+
+#[cfg(feature = "metadata")]
+impl<A: NiceResultConverter + ResultTypeInfo, B: NiceResultConverter + ResultTypeInfo>
+    NiceResultConverter for Vec<(A, B)>
+{
+    fn register_swift_result_converter(ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        <BridgeVec<(A, B)>>::register_swift_result_converter(ctx)
+    }
+}
+
+impl<A: ResultTypeInfo, B: ResultTypeInfo> ResultTypeInfo for Option<(A, B)> {
+    type ResultType = OptionalOf<PairOf<A::ResultType, B::ResultType>>;
+
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        match self {
+            Some(value) => Ok(OptionalOf::some(value.convert_into()?)),
+            None => Ok(OptionalOf::NONE),
+        }
+    }
+}
+#[cfg(feature = "metadata")]
+impl<A: NiceResultConverter + ResultTypeInfo, B: NiceResultConverter + ResultTypeInfo>
+    NiceResultConverter for Option<(A, B)>
+{
+    fn register_swift_result_converter(ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        let opt = OptionalOf::<<(A, B) as ResultTypeInfo>::ResultType>::register_c_type(ctx);
+        let opt = opt.swift_name();
+        let ty = <(A, B) as NiceResultConverter>::register_swift_result_converter(ctx);
+        SwiftReturnConverter {
+            nice_type: format!("{}?", ty.nice_type),
+            converter_type: format!("OptionalReturnConverter<{}, {opt}>", ty.converter_type),
+        }
     }
 }
 
@@ -1737,6 +2272,8 @@ impl ResultTypeInfo for PreKeysResponse {
     type ResultType = ffi::FfiPreKeysResponse;
 
     fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        let unidentified_access_key_fingerprint =
+            self.unidentified_access_key_fingerprint.convert_into()?;
         Ok(ffi::FfiPreKeysResponse {
             identity_key: Box::into_raw(Box::new(self.identity_key.into_public_key())).into(),
             pre_key_bundles: OwnedBufferOf::from(
@@ -1746,7 +2283,68 @@ impl ResultTypeInfo for PreKeysResponse {
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
             ),
+            unidentified_access_key_fingerprint,
+            unrestricted_unidentified_access: self.unrestricted_unidentified_access,
         })
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for PreKeysResponse {
+    fn register_swift_result_converter(ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        <Option<[u8; 32]> as NiceResultConverter>::register_swift_result_converter(ctx);
+        SwiftReturnConverter {
+            nice_type: "PreKeysResponse".to_owned(),
+            converter_type: "PreKeysResponseConverter".to_owned(),
+        }
+    }
+}
+
+/// An IdentityKey is small enough to Copy if used as an argument.
+impl SimpleArgTypeInfo for IdentityKey {
+    type ArgType = <BridgeHandleRef<'static, PublicKey> as ArgTypeInfoBase>::ArgType;
+
+    fn convert_from(foreign: Self::ArgType) -> SignalFfiResult<Self> {
+        let mut borrowed = BridgeHandleRef::<PublicKey>::borrow(foreign)?;
+        let copied = **BridgeHandleRef::load_from(&mut borrowed);
+        Ok(IdentityKey::new(copied))
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceArgConverter for IdentityKey {
+    fn register_swift_arg_converter(_ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+        SwiftArgConverter {
+            nice_type: "IdentityKey".into(),
+            converter_type: "IdentityKeyByValueArgConverter".to_owned(),
+        }
+    }
+}
+
+impl ResultTypeInfo for IdentityKey {
+    type ResultType = <PublicKey as ResultTypeInfo>::ResultType;
+
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        self.into_public_key().convert_into()
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for IdentityKey {
+    fn register_swift_result_converter(_ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        SwiftReturnConverter {
+            nice_type: "IdentityKey".into(),
+            converter_type: "IdentityKeyResultConverter".into(),
+        }
+    }
+}
+
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for Option<SenderCertificate> {
+    fn register_swift_result_converter(_ctx: &mut SwiftMetadataContext) -> SwiftReturnConverter {
+        SwiftReturnConverter {
+            nice_type: "SenderCertificate?".into(),
+            converter_type:
+                "OptionalBridgeHandleConverter<SignalMutPointerSenderCertificate, SenderCertificate>"
+                    .into(),
+        }
     }
 }
 
@@ -1935,6 +2533,21 @@ macro_rules! ffi_bridge_as_handle {
                 }
             }
             #[cfg(feature = "metadata")]
+            impl $crate::ffi::NiceArgConverter for &mut $typ {
+                fn register_swift_arg_converter(
+                    _ctx: &mut $crate::metadata::ffi::SwiftMetadataContext
+                ) -> $crate::metadata::ffi::SwiftArgConverter {
+                    $crate::metadata::ffi::SwiftArgConverter {
+                        nice_type: $swift_type.into(),
+                        converter_type: format!(
+                            "BridgeHandleMutRefConverter<SignalMutPointer{}, {}>",
+                            stringify!($typ),
+                            $swift_type,
+                        ),
+                    }
+                }
+            }
+            #[cfg(feature = "metadata")]
             impl $crate::ffi::NiceResultConverter for $typ {
                 fn register_swift_result_converter(
                     _ctx: &mut $crate::metadata::ffi::SwiftMetadataContext
@@ -2040,6 +2653,105 @@ trivial!(i64, "Int64");
 trivial!(usize, "UInt");
 trivial!(bool, "Bool");
 trivial!(f64, "Double");
+trivial!(f32, "Float");
+
+impl ResultTypeInfo for U31 {
+    type ResultType = u32;
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        u32::from(self).convert_into()
+    }
+}
+nice_identity_result_converter!(U31, "UInt32");
+impl ResultTypeInfo for U53 {
+    type ResultType = u64;
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        u64::from(self).convert_into()
+    }
+}
+nice_identity_result_converter!(U53, "UInt64");
+impl ResultTypeInfo for U63 {
+    type ResultType = u64;
+    fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+        u64::from(self).convert_into()
+    }
+}
+nice_identity_result_converter!(U63, "UInt64");
+
+macro_rules! return_optional {
+    ($ty:ty) => {
+        impl ResultTypeInfo for Option<$ty> {
+            type ResultType = OptionalOf<<$ty as ResultTypeInfo>::ResultType>;
+
+            fn convert_into(self) -> SignalFfiResult<Self::ResultType> {
+                Ok(if let Some(x) = self {
+                    OptionalOf::some(x.convert_into()?)
+                } else {
+                    OptionalOf::NONE
+                })
+            }
+        }
+        #[cfg(feature = "metadata")]
+        impl NiceResultConverter for Option<$ty> {
+            fn register_swift_result_converter(
+                ctx: &mut SwiftMetadataContext,
+            ) -> SwiftReturnConverter {
+                let opt = OptionalOf::<<$ty as ResultTypeInfo>::ResultType>::register_c_type(ctx);
+                let opt = opt.swift_name();
+                let ty = <$ty as NiceResultConverter>::register_swift_result_converter(ctx);
+                SwiftReturnConverter {
+                    nice_type: format!("{}?", ty.nice_type),
+                    converter_type: format!(
+                        "OptionalReturnConverter<{}, {opt}>",
+                        ty.converter_type
+                    ),
+                }
+            }
+        }
+    };
+}
+
+macro_rules! simple_optional {
+    ($ty:ty) => {
+        impl SimpleArgTypeInfo for Option<$ty> {
+            type ArgType = OptionalOf<<$ty as SimpleArgTypeInfo>::ArgType>;
+
+            fn convert_from(foreign: Self::ArgType) -> SignalFfiResult<Self> {
+                Ok(if foreign.present {
+                    Some(<$ty as SimpleArgTypeInfo>::convert_from(unsafe {
+                        foreign.value.assume_init_read()
+                    })?)
+                } else {
+                    None
+                })
+            }
+        }
+        #[cfg(feature = "metadata")]
+        impl NiceArgConverter for Option<$ty> {
+            fn register_swift_arg_converter(ctx: &mut SwiftMetadataContext) -> SwiftArgConverter {
+                let opt = <OptionalOf<<$ty as SimpleArgTypeInfo>::ArgType>>::register_c_type(ctx);
+                let opt = opt.swift_name();
+                let ty = <$ty as NiceArgConverter>::register_swift_arg_converter(ctx);
+                SwiftArgConverter {
+                    nice_type: format!("{}?", ty.nice_type),
+                    converter_type: format!("OptionalArgConverter<{}, {opt}>", ty.converter_type),
+                }
+            }
+        }
+        return_optional!($ty);
+    };
+}
+simple_optional!(f32);
+simple_optional!(bool);
+simple_optional!(Vec<u8>);
+return_optional!(libsignal_protocol::Pni);
+return_optional!(uuid::Uuid);
+simple_optional!(ProfileKeyVersion);
+simple_optional!(zkgroup::avatars::AvatarUploadCredential);
+return_optional!(libsignal_net_chat::api::purchase::ChargeFailure);
+return_optional!(crate::net::chat::remote_derives::BridgeWebAuthnAuthenticationParameters);
+return_optional!(crate::net::chat::remote_derives::TaggedBadges);
+return_optional!(crate::net::chat::remote_derives::BackupEntitlement);
+return_optional!(crate::net::chat::remote_derives::FetchedProfile);
 
 #[cfg(test)]
 mod test {

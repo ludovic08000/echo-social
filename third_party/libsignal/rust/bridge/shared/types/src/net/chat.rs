@@ -18,8 +18,11 @@ use futures_util::{FutureExt as _, Stream, StreamExt as _};
 use http::status::InvalidStatusCode;
 use http::uri::{InvalidUri, PathAndQuery};
 use http::{HeaderMap, HeaderName, HeaderValue};
-use libsignal_account_keys::{MEDIA_ENCRYPTION_KEY_LEN, MEDIA_ID_LEN};
-use libsignal_bridge_macros::{BridgedAsValue, bridge_callbacks};
+use libsignal_account_keys::{
+    InvalidMfaMetadata, MEDIA_ENCRYPTION_KEY_LEN, MEDIA_ID_LEN, MfaMetadata,
+};
+use libsignal_bridge_macros::{BridgedAsValue, StructuralFrom, bridge_callbacks};
+use libsignal_core::{Aci, Pni, ServiceId};
 use libsignal_net::chat::fake::FakeChatRemote;
 use libsignal_net::chat::server_requests::DisconnectCause;
 use libsignal_net::chat::ws::ListenerEvent;
@@ -37,19 +40,28 @@ use libsignal_net::infra::tcp_ssl::InvalidProxyConfig;
 use libsignal_net::infra::{EnableDomainFronting, EnforceMinimumTls, OverrideNagleAlgorithm};
 use libsignal_net_chat::api::backups::BackupAuthCredentialRejected;
 use libsignal_net_chat::api::{Auth as AuthConn, RequestError, Unauth};
+use libsignal_net_chat::grpc::accounts::{
+    AccountIdentity, ConfirmedMfaKey, MfaKeyKind, PendingTotpKey, TotpParameters,
+    WebAuthnCreateParameters,
+};
 use libsignal_net_chat::grpc::backups::{
     CopyBackupMediaFailure, CopyBackupMediaItem, CopyBackupMediaOutcome, DeleteBackupMediaItem,
     MediaBackupInfo, MessageBackupInfo,
 };
+use libsignal_net_chat::grpc::keys::{IdentityKeyOutcome, PreKeyCounts};
+use libsignal_net_chat::grpc::profiles::AvatarCdnUrlValidationConfig;
 use libsignal_net_chat::stream_util::{
     BulkPolledStream, BulkPolledStreamChunk, BulkPolledStreamTerminationReason,
 };
-use libsignal_protocol::{IdentityKey, PreKeyBundle, Timestamp};
+use libsignal_protocol::{IdentityKey, Timestamp};
 use static_assertions::assert_impl_all;
 
 use crate::net::ConnectionManager;
 use crate::net::remote_config::RemoteConfigKey;
-use crate::support::{AsyncMutex, BridgeVec, BridgedError, LimitedLifetimeRef};
+use crate::support::{
+    AsType, AsyncMutex, BridgeVec, BridgedError, IllegalArgumentError, LimitedLifetimeRef,
+    RequestOrArgumentError, str_as_int,
+};
 use crate::*;
 
 pub type ChatConnectionInfo = ConnectionInfo;
@@ -109,6 +121,7 @@ enum MaybeChatConnection {
         runtime: tokio::runtime::Handle,
         pending: AsyncMutex<chat::PendingChatConnection>,
         grpc_overrides: HashMap<&'static str, chat::GrpcOverride>,
+        offer_compression_for_key_transparency: bool,
     },
     TemporarilyEvicted,
 }
@@ -133,6 +146,8 @@ impl UnauthenticatedChatConnection {
                 runtime: tokio::runtime::Handle::current(),
                 pending: pending.into(),
                 grpc_overrides,
+                offer_compression_for_key_transparency: connection_manager
+                    .offer_compression_for_key_transparency(),
             }
             .into(),
         })
@@ -240,6 +255,8 @@ impl AuthenticatedChatConnection {
                 runtime: tokio::runtime::Handle::current(),
                 pending: pending.into(),
                 grpc_overrides,
+                offer_compression_for_key_transparency: connection_manager
+                    .offer_compression_for_key_transparency(),
             }
             .into(),
         })
@@ -327,6 +344,7 @@ impl ProvisioningChatConnection {
                 runtime: tokio::runtime::Handle::current(),
                 pending: pending.into(),
                 grpc_overrides: Default::default(),
+                offer_compression_for_key_transparency: false,
             }
             .into(),
         })
@@ -399,6 +417,7 @@ impl<C: AsRef<tokio::sync::RwLock<MaybeChatConnection>> + Sync> BridgeChatConnec
                 runtime: _,
                 pending,
                 grpc_overrides: _,
+                offer_compression_for_key_transparency: _,
             } => pending.lock().await.disconnect().await,
             MaybeChatConnection::TemporarilyEvicted => {
                 unreachable!("unobservable state");
@@ -416,6 +435,7 @@ impl<C: AsRef<tokio::sync::RwLock<MaybeChatConnection>> + Sync> BridgeChatConnec
                 runtime: _,
                 pending,
                 grpc_overrides: _,
+                offer_compression_for_key_transparency: _,
             } => pending.blocking_lock().connection_info(),
             MaybeChatConnection::TemporarilyEvicted => unreachable!("unobservable state"),
         }
@@ -447,12 +467,13 @@ pub(crate) async fn connect_registration_chat(
         tokio_runtime.clone(),
         pending,
         Default::default(),
+        false,
         Box::new(listener),
     )))
 }
 
 fn init_listener(connection: &mut MaybeChatConnection, listener: chat::ws::EventListener) {
-    let (tokio_runtime, pending, grpc_overrides) =
+    let (tokio_runtime, pending, grpc_overrides, offer_compression_for_key_transparency) =
         match std::mem::replace(connection, MaybeChatConnection::TemporarilyEvicted) {
             MaybeChatConnection::Running(chat_connection) => {
                 *connection = MaybeChatConnection::Running(chat_connection);
@@ -462,7 +483,13 @@ fn init_listener(connection: &mut MaybeChatConnection, listener: chat::ws::Event
                 runtime,
                 pending,
                 grpc_overrides,
-            } => (runtime, pending, grpc_overrides),
+                offer_compression_for_key_transparency,
+            } => (
+                runtime,
+                pending,
+                grpc_overrides,
+                offer_compression_for_key_transparency,
+            ),
             MaybeChatConnection::TemporarilyEvicted => panic!("should be a temporary state"),
         };
 
@@ -470,6 +497,7 @@ fn init_listener(connection: &mut MaybeChatConnection, listener: chat::ws::Event
         tokio_runtime,
         pending.into_inner(),
         grpc_overrides,
+        offer_compression_for_key_transparency,
         listener,
     ))
 }
@@ -483,8 +511,15 @@ impl FakeChatConnection {
         grpc_overrides: impl IntoIterator<Item = &'static str>,
         alerts: impl IntoIterator<Item = &'a str>,
     ) -> (Self, FakeChatRemote) {
-        let (inner, remote) =
-            ChatConnection::new_fake(tokio_runtime, listener, grpc_overrides, alerts);
+        let (inner, remote) = ChatConnection::new_fake(
+            tokio_runtime,
+            listener,
+            chat::fake::FakeChatOptions {
+                grpc_overrides: grpc_overrides.into_iter().collect(),
+                offer_compression_for_key_transparency: false,
+                alerts: alerts.into_iter().collect(),
+            },
+        );
         (Self(inner), remote)
     }
 
@@ -642,6 +677,8 @@ fn make_route_provider(
     let inner = chat_connect.route_provider_with_options(
         enable_domain_fronting,
         enforce_minimum_tls,
+        connection_manager.expire_ed25519_root_for_chat(),
+        connection_manager.expire_rsa_root_for_chat(),
         OverrideNagleAlgorithm::OverrideToOff,
     );
     Ok(DirectOrProxyProvider {
@@ -662,7 +699,7 @@ pub struct ResponseAndDebugInfo {
     pub debug_info: ChatServiceDebugInfo,
 }
 
-bridge_as_handle!(HttpRequest);
+bridge_as_handle!(HttpRequest, swift_type = "ChatRequest.InternalRequest");
 
 /// Newtype wrapper for implementing [`TryFrom`]`
 pub struct HttpMethod(http::Method);
@@ -848,11 +885,6 @@ impl dyn ProvisioningListener {
     }
 }
 
-pub struct PreKeysResponse {
-    pub identity_key: IdentityKey,
-    pub pre_key_bundles: Vec<PreKeyBundle>,
-}
-
 // Must be kept in sync with the app languages.
 #[repr(u8)]
 #[derive(derive_more::TryFrom)]
@@ -865,6 +897,36 @@ pub enum UserBasedSendAuthorizationKind {
 }
 
 #[derive(BridgedAsValue)]
+#[bridge(arg = false)]
+pub struct BridgeAccountIdentity {
+    pub aci: Aci,
+    pub pni: Option<Pni>,
+    pub e164: Option<String>,
+    pub username_hash: Option<Vec<u8>>,
+    pub username_link_handle: Option<uuid::Uuid>,
+}
+
+impl From<AccountIdentity> for BridgeAccountIdentity {
+    fn from(value: AccountIdentity) -> Self {
+        let AccountIdentity {
+            aci,
+            pni,
+            e164,
+            username_hash,
+            username_link_handle,
+        } = value;
+        Self {
+            aci,
+            pni,
+            e164: e164.map(|e164| e164.to_string()),
+            username_hash: username_hash.map(Vec::from),
+            username_link_handle,
+        }
+    }
+}
+
+#[derive(BridgedAsValue)]
+#[bridge(jni_nice_type = "org.signal.libsignal.net.CopyBackupMediaItem")]
 pub struct BridgeCopyBackupMediaItem {
     pub source_attachment_cdn: i32,
     pub source_key: String,
@@ -874,41 +936,127 @@ pub struct BridgeCopyBackupMediaItem {
 }
 
 // TODO: This can go away when we implement u32 and u64 Nice bridging to Kotlin.
-#[derive(BridgedAsValue)]
-#[bridge(arg = false)]
+#[derive(BridgedAsValue, StructuralFrom)]
+#[structural_from(MessageBackupInfo)]
+#[bridge(
+    arg = false,
+    jni_nice_type = "org.signal.libsignal.net.MessageBackupInfo"
+)]
 pub struct BridgeMessageBackupInfo {
     pub backup_dir: String,
-    pub cdn: i32,
+    pub cdn: AsType<u32, i32, { str_as_int("cdn") }>,
     pub backup_name: String,
 }
 
-impl From<MessageBackupInfo> for BridgeMessageBackupInfo {
-    fn from(value: MessageBackupInfo) -> Self {
+#[derive(BridgedAsValue, StructuralFrom)]
+#[structural_from(MediaBackupInfo)]
+#[bridge(
+    arg = false,
+    jni_nice_type = "org.signal.libsignal.net.MediaBackupInfo"
+)]
+pub struct BridgeMediaBackupInfo {
+    pub backup_dir: String,
+    pub media_dir: String,
+    pub used_space: AsType<u64, i64, { str_as_int("usedSpace") }>,
+}
+
+// TODO: When u32 Nice bridging to Kotlin is implemented, this becomes a remote derive on
+// libsignal_net_chat::grpc::keys::PreKeyCounts (and gets renamed PreKeyCountsInternal to match),
+// dropping this `StructuralFrom` impl.
+#[derive(BridgedAsValue, StructuralFrom)]
+#[structural_from(PreKeyCounts)]
+#[bridge(arg = false, jni_nice_type = "org.signal.libsignal.net.PreKeyCounts")]
+pub struct BridgePreKeyCounts {
+    pub aci_ec_pre_key_count: AsType<u32, i32, { str_as_int("AciEcPreKeyCnt") }>,
+    pub aci_kem_pre_key_count: AsType<u32, i32, { str_as_int("AciKemPreKeyCnt") }>,
+    pub pni_ec_pre_key_count: AsType<u32, i32, { str_as_int("PniEcPreKeyCnt") }>,
+    pub pni_kem_pre_key_count: AsType<u32, i32, { str_as_int("PniKemPreKeyCnt") }>,
+}
+
+// TODO: More i32/u32 cheating.
+#[derive(BridgedAsValue, StructuralFrom)]
+#[structural_from(TotpParameters)]
+#[bridge(arg = false)]
+pub struct BridgeTotpParameters {
+    pub algorithm: String,
+    pub password_length: AsType<u32, i32, { str_as_int("passwordLength") }>,
+    pub time_step_seconds: AsType<u32, i32, { str_as_int("timeStepSeconds") }>,
+}
+
+#[derive(BridgedAsValue, StructuralFrom)]
+#[structural_from(PendingTotpKey)]
+#[bridge(arg = false)]
+pub struct BridgePendingTotpKey {
+    pub key: Vec<u8>,
+    pub parameters: BridgeTotpParameters,
+}
+
+#[derive(BridgedAsValue)]
+#[bridge(arg = false)]
+pub struct BridgeMfaMetadata {
+    pub name: String,
+    pub created_at: Timestamp,
+}
+
+impl From<MfaMetadata> for BridgeMfaMetadata {
+    fn from(value: MfaMetadata) -> Self {
         Self {
-            backup_dir: value.backup_dir,
-            cdn: value.cdn.try_into().expect("CDN numbers are small"),
-            backup_name: value.backup_name,
+            name: value.name().to_owned(),
+            created_at: value.created_at(),
         }
     }
 }
 
+/// The metadata attached to a confirmed MFA key, or a marker that it couldn't be read with the
+/// SVR key provided to the listing.
 #[derive(BridgedAsValue)]
 #[bridge(arg = false)]
-pub struct BridgeMediaBackupInfo {
-    pub backup_dir: String,
-    pub media_dir: String,
-    pub used_space: i64,
+pub enum BridgeConfirmedMfaKeyMetadata {
+    Metadata(BridgeMfaMetadata),
+    Unreadable,
 }
 
-impl From<MediaBackupInfo> for BridgeMediaBackupInfo {
-    fn from(value: MediaBackupInfo) -> Self {
+/// The kind of a confirmed MFA key.
+#[derive(BridgedAsValue, StructuralFrom, Clone, Copy, PartialEq, Eq, Debug)]
+#[structural_from(MfaKeyKind)]
+#[bridge(arg = false)]
+pub enum BridgeMfaKeyKind {
+    Totp,
+    WebAuthn,
+    Unknown,
+}
+
+#[derive(BridgedAsValue, StructuralFrom)]
+#[structural_from(WebAuthnCreateParameters)]
+#[bridge(arg = false)]
+pub struct BridgeWebAuthnCreateParameters {
+    pub user_handle: Vec<u8>,
+    // This will be bridged as List<Object> to Java, which is less efficient than it could be, but
+    // in practice, the list will contain only a handful of elements.
+    pub allowed_algorithms: BridgeVec<i32>,
+    pub exclude_credential_ids: BridgeVec<Vec<u8>>,
+}
+
+#[derive(BridgedAsValue)]
+#[bridge(arg = false)]
+pub struct BridgeConfirmedMfaKey {
+    pub id: i32,
+    pub metadata: BridgeConfirmedMfaKeyMetadata,
+    pub kind: BridgeMfaKeyKind,
+}
+
+impl From<ConfirmedMfaKey> for BridgeConfirmedMfaKey {
+    fn from(value: ConfirmedMfaKey) -> Self {
+        let ConfirmedMfaKey { id, metadata, kind } = value;
         Self {
-            backup_dir: value.backup_dir,
-            media_dir: value.media_dir,
-            used_space: value
-                .used_space
+            id: u32::from(id)
                 .try_into()
-                .expect("space measurements fit in i64"),
+                .expect("validated by libsignal-net-chat"),
+            metadata: match metadata {
+                Ok(metadata) => BridgeConfirmedMfaKeyMetadata::Metadata(metadata.into()),
+                Err(InvalidMfaMetadata) => BridgeConfirmedMfaKeyMetadata::Unreadable,
+            },
+            kind: kind.into(),
         }
     }
 }
@@ -1071,6 +1219,7 @@ bridge_as_handle!(
 );
 
 #[derive(BridgedAsValue)]
+#[bridge(jni_nice_type = "org.signal.libsignal.net.DeleteBackupMediaItem")]
 pub struct BridgeDeleteBackupMediaItem {
     pub media_id: [u8; MEDIA_ID_LEN],
     pub cdn: i32,
@@ -1084,6 +1233,12 @@ impl From<DeleteBackupMediaItem> for BridgeDeleteBackupMediaItem {
         }
     }
 }
+
+bridge_as_handle!(
+    AvatarCdnUrlValidationConfig,
+    swift_type = "AvatarCdnUrlValidationConfig",
+    jni_class = "org.signal.libsignal.net.AvatarCdnUrlValidationConfig",
+);
 
 #[derive(BridgedAsValue)]
 #[bridge(arg = false)]
@@ -1104,14 +1259,487 @@ bridge_as_handle!(
     jni_class = "org.signal.libsignal.net.internal.DeleteBackupMediaStream",
 );
 
+#[derive(BridgedAsValue)]
+pub struct BridgeCheckIdentityKeysInput {
+    pub target: ServiceId,
+    pub identity_key: IdentityKey,
+}
+impl From<(ServiceId, IdentityKey)> for BridgeCheckIdentityKeysInput {
+    fn from((target, identity_key): (ServiceId, IdentityKey)) -> Self {
+        Self {
+            target,
+            identity_key,
+        }
+    }
+}
+
+#[derive(BridgedAsValue)]
+#[bridge(arg = false, ffi_nice_type = "CheckIdentityKeysItem")]
+pub struct BridgeCheckIdentityKeysItem {
+    pub target: ServiceId,
+    pub outcome: IdentityKeyOutcome,
+}
+
+impl From<(ServiceId, IdentityKeyOutcome)> for BridgeCheckIdentityKeysItem {
+    fn from((target, outcome): (ServiceId, IdentityKeyOutcome)) -> Self {
+        Self { target, outcome }
+    }
+}
+
+#[derive(BridgedAsValue)]
+#[bridge(arg = false)]
+pub struct CheckIdentityKeysNextChunk {
+    pub chunk: BridgeVec<BridgeCheckIdentityKeysItem>,
+    pub termination: Option<BulkPolledStreamTerminationReason<RequestError<Infallible>>>,
+}
+
+#[derive(derive_more::From, derive_more::Deref)]
+pub struct CheckIdentityKeysStream(
+    BridgeBulkPolledStream<BridgeCheckIdentityKeysItem, RequestError<Infallible>>,
+);
+
+bridge_as_handle!(
+    CheckIdentityKeysStream,
+    swift_type = "CheckIdentityKeysStream",
+    jni_class = "org.signal.libsignal.net.internal.CheckIdentityKeysStream"
+);
+
+/// A provisioning session opened by the secondary. See
+/// [`libsignal_net_chat::grpc::provisioning::ProvisioningSession`].
+///
+/// The session is taken out once its provisioning message is requested, which erases its secrets
+/// even if that request is cancelled. [`Self::close`] drops it early, which also closes the stream.
+/// Any call after either fails.
+pub struct ProvisioningSession {
+    session: AsyncMutex<Option<libsignal_net_chat::grpc::provisioning::ProvisioningSession>>,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+
+impl ProvisioningSession {
+    pub fn new(session: libsignal_net_chat::grpc::provisioning::ProvisioningSession) -> Self {
+        Self {
+            session: AsyncMutex::from(Some(session)),
+            closed: Default::default(),
+        }
+    }
+
+    pub async fn qr_code_contents(
+        &self,
+    ) -> Result<
+        libsignal_net_chat::grpc::provisioning::ProvisioningQrCodeContents,
+        RequestOrArgumentError<libsignal_net_chat::grpc::provisioning::ProvisioningSessionExpired>,
+    > {
+        self.unless_closed(async {
+            let mut session = self.session.lock().await;
+            let session = session.as_mut().ok_or_else(Self::already_finished)?;
+            Ok(session.qr_code_contents().await?)
+        })
+        .await
+    }
+
+    pub async fn provision_message(
+        &self,
+    ) -> Result<
+        libsignal_provisioning::v2::DecryptedProvisionEnvelope,
+        RequestOrArgumentError<
+            libsignal_net_chat::grpc::provisioning::ReceiveProvisionMessageError,
+        >,
+    > {
+        self.unless_closed(async {
+            let session = {
+                let mut session = self.session.lock().await;
+                // Check before taking the session, so calling this too early doesn't end it.
+                if !session
+                    .as_ref()
+                    .ok_or_else(Self::already_finished)?
+                    .has_qr_code_contents()
+                {
+                    return Err(IllegalArgumentError::new(
+                        "provision_message called before qr_code_contents",
+                    )
+                    .into());
+                }
+                session.take().expect("checked above")
+            };
+            Ok(session.provision_message().await?)
+        })
+        .await
+    }
+
+    /// Drops the session, which closes its stream and erases its secrets. Any pending call returns
+    /// an error.
+    pub fn close(&self) {
+        // First tell any pending calls to stop, which releases the lock if one holds it.
+        _ = self.closed.send_replace(true);
+        // Then drop the session, if a pending provision_message call hasn't already taken it.
+        _ = self.session.blocking_lock().take();
+    }
+
+    /// Runs `operation`, unless the session is closed first.
+    async fn unless_closed<T, E>(
+        &self,
+        operation: impl Future<Output = Result<T, RequestOrArgumentError<E>>>,
+    ) -> Result<T, RequestOrArgumentError<E>> {
+        let mut closed = self.closed.subscribe();
+        // The "biased" isn't necessary for correctness, but it's simpler to reason about.
+        tokio::select! { biased;
+            // Closing isn't a bug in the client or server, so report it like a deadline that
+            // passed right away.
+            _ = closed.wait_for(|closed| *closed) => Err(RequestError::Timeout.into()),
+            result = operation => result,
+        }
+    }
+
+    /// The error for a call made after the session's provisioning message was already requested.
+    fn already_finished<E>() -> RequestOrArgumentError<E> {
+        IllegalArgumentError::new("provisioning session already finished").into()
+    }
+}
+
+bridge_as_handle!(
+    ProvisioningSession,
+    swift_type = "ProvisioningSessionHandle",
+    jni_class = "org.signal.libsignal.net.internal.ProvisioningSessionHandle",
+);
+
+#[derive(PartialEq, Eq, derive_more::Deref, derive_more::From, derive_more::Into)]
+pub struct ReceiptLevelHashMap<T>(HashMap<::zkgroup::ReceiptLevel, T>);
+
+impl<T> FromIterator<(::zkgroup::ReceiptLevel, T)> for ReceiptLevelHashMap<T> {
+    fn from_iter<I: IntoIterator<Item = (::zkgroup::ReceiptLevel, T)>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl<T> IntoIterator for ReceiptLevelHashMap<T> {
+    type Item = (::zkgroup::ReceiptLevel, T);
+    type IntoIter = <HashMap<::zkgroup::ReceiptLevel, T> as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
 pub mod remote_derives {
     use libsignal_bridge_macros::StructuralFrom;
     use libsignal_core::DeviceId;
+    use libsignal_net_chat::api::S3UploadForm;
+    use libsignal_net_chat::grpc::payments::{Currency, CurrencyConversions};
+    use libsignal_net_chat::grpc::profiles::{
+        BadgeId, CdnUrl, PaymentAddress, Profile as ActualProfile, ProfileDataHash, ProfileEtag,
+    };
 
     use super::*;
+    use crate::support::{U31, U53};
 
     #[derive(BridgedAsValue)]
-    #[bridge(remote = libsignal_net_chat::grpc::devices::LinkedDevice)]
+    #[bridge(
+        arg = false,
+        remote = libsignal_net_chat::grpc::provisioning::ProvisioningQrCodeContents,
+        ffi_nice_type = "ProvisioningV2.ProvisioningQrCodeContents",
+        jni_nice_type = "org.signal.libsignal.provisioning.v2.ProvisioningQrCodeContents",
+    )]
+    #[allow(unused)]
+    struct ProvisioningQrCodeContents {
+        address: [u8; libsignal_net_chat::grpc::provisioning::PROVISIONING_ADDRESS_LEN],
+        public_key_hash: [u8; 32],
+        psk: [u8; 32],
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::profiles::UnauthProfileAuthorization,
+        ffi_nice_type = "UnauthProfileAuthorization",
+    )]
+    #[allow(unused)]
+    enum UnauthProfileAuthorization {
+        AccessKey([u8; 16]),
+        GroupSend(::zkgroup::groups::GroupSendFullToken),
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::api::UserBasedAuthorization,
+        ffi_nice_type = "UserBasedAuthorization",
+    )]
+    #[allow(unused)]
+    enum UserBasedAuthorizationInternal {
+        AccessKey([u8; 16]),
+        GroupSend(::zkgroup::groups::GroupSendFullToken),
+        UnrestrictedUnauthenticatedAccess,
+    }
+
+    #[derive(BridgedAsValue, StructuralFrom)]
+    #[bridge(
+        arg = false,
+        ffi_nice_type = "FetchedProfile",
+        jni_nice_type = "org.signal.libsignal.net.FetchedProfile"
+    )]
+    #[structural_from(libsignal_net_chat::grpc::profiles::FetchedProfile)]
+    pub struct FetchedProfile {
+        pub profile: Profile,
+        pub etag: Option<ProfileEtag>,
+        pub v2_data_hash: Option<ProfileDataHash>,
+        pub identity_key: IdentityKey,
+        pub unidentified_access_key_fingerprint: Option<[u8; 32]>,
+        pub unrestricted_unidentified_access: bool,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::profiles::ProfileFieldWithMaxLength,
+        ffi_nice_type = "ProfileFieldWithMaxLength",
+        jni_nice_type = "org.signal.libsignal.net.ProfileFieldWithMaxLength",
+    )]
+    #[allow(unused)]
+    enum ProfileFieldWithMaxLength {
+        GivenName,
+        FamilyName,
+        About,
+        AboutEmoji,
+        Avatar,
+        PaymentAddress,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(jni_nice_type = "org.signal.libsignal.net.ProfileValidationError")]
+    pub enum ProfileValidationErrorInternal {
+        FieldTooLong {
+            field: libsignal_net_chat::grpc::profiles::ProfileFieldWithMaxLength,
+            len: i32,
+            max_len: i32,
+        },
+        AvatarUrlInvalid,
+    }
+    impl From<libsignal_net_chat::grpc::profiles::ProfileValidationError>
+        for ProfileValidationErrorInternal
+    {
+        fn from(value: libsignal_net_chat::grpc::profiles::ProfileValidationError) -> Self {
+            match value {
+                libsignal_net_chat::grpc::profiles::ProfileValidationError::FieldTooLong {
+                    field,
+                    len,
+                    max_len,
+                } => Self::FieldTooLong {
+                    field,
+                    len: len.try_into().expect("fits in i32"),
+                    max_len: max_len.try_into().expect("fits in i32"),
+                },
+                libsignal_net_chat::grpc::profiles::ProfileValidationError::AvatarUrlInvalid => {
+                    Self::AvatarUrlInvalid
+                }
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue, StructuralFrom)]
+    #[structural_from(ActualProfile)]
+    #[bridge(
+        ffi_nice_type = "Profile",
+        jni_nice_type = "org.signal.libsignal.net.Profile"
+    )]
+    pub struct Profile {
+        pub given_name: String,
+        pub family_name: String,
+        pub about: String,
+        pub about_emoji: String,
+        pub avatar: Option<CdnUrl>,
+        pub phone_number_sharing: Option<bool>,
+        pub payment_address: Option<PaymentAddress>,
+        pub badge_ids: BridgeVec<BadgeId>,
+    }
+    impl From<Profile> for ActualProfile {
+        fn from(
+            Profile {
+                given_name,
+                family_name,
+                about,
+                about_emoji,
+                avatar,
+                phone_number_sharing,
+                payment_address,
+                badge_ids,
+            }: Profile,
+        ) -> Self {
+            Self {
+                given_name,
+                family_name,
+                about,
+                about_emoji,
+                avatar,
+                phone_number_sharing,
+                payment_address,
+                badge_ids: badge_ids.0,
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(arg = false)]
+    pub struct CurrencyInternal {
+        pub base: String,
+        pub conversions: BridgeVec<(String, String)>,
+    }
+    impl From<Currency> for CurrencyInternal {
+        fn from(Currency { base, conversions }: Currency) -> Self {
+            Self {
+                base,
+                conversions: BridgeVec(conversions.into_iter().collect()),
+            }
+        }
+    }
+    #[derive(BridgedAsValue, StructuralFrom)]
+    #[bridge(arg = false)]
+    #[structural_from(CurrencyConversions)]
+    pub struct CurrencyConversionsInternal {
+        pub timestamp_ms: Timestamp,
+        pub currencies: BridgeVec<CurrencyInternal>,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_grpc::proto::chat::common::BadgeSvg,
+        ffi_nice_type = "BadgeSvg",
+        jni_nice_type = "org.signal.libsignal.net.BadgeSvg",
+    )]
+    #[allow(unused)]
+    struct BadgeSvg {
+        light: String,
+        dark: String,
+    }
+
+    #[derive(BridgedAsValue, StructuralFrom)]
+    #[bridge(
+        ffi_nice_type = "Badge",
+        jni_nice_type = "org.signal.libsignal.net.Badge"
+    )]
+    #[structural_from(libsignal_net_grpc::proto::chat::common::Badge)]
+    pub struct Badge {
+        pub id: String,
+        pub category: String,
+        pub name: String,
+        pub description: String,
+        pub sprites6: BridgeVec<String>,
+        pub svg: String,
+        pub svgs: BridgeVec<libsignal_net_chat::grpc::remote_configuration::BadgeSvg>,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        ffi_nice_type = "TaggedBadges",
+        jni_nice_type = "org.signal.libsignal.net.TaggedBadges"
+    )]
+    pub struct TaggedBadges {
+        pub badges: HashMap<String, Badge>,
+        pub etag: Vec<u8>,
+    }
+    impl From<libsignal_net_chat::grpc::remote_configuration::TaggedBadges> for TaggedBadges {
+        fn from(
+            libsignal_net_chat::grpc::remote_configuration::TaggedBadges{ badges, etag }: libsignal_net_chat::grpc::remote_configuration::TaggedBadges,
+        ) -> Self {
+            TaggedBadges {
+                badges: badges.into_iter().map(|(k, v)| (k, v.into())).collect(),
+                etag,
+            }
+        }
+    }
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::login_purchase::LoginReceiptLevel,
+        ffi_nice_type = "LoginReceiptLevel",
+        jni_nice_type = "org.signal.libsignal.net.LoginReceiptLevel",
+    )]
+    #[allow(unused)]
+    enum LoginReceiptLevel {
+        Normal,
+        Sandbox,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::credentials::AuthCheckResult,
+        ffi_nice_type = "AuthCheckResult",
+        jni_nice_type = "org.signal.libsignal.net.AuthCheckResult",
+    )]
+    #[allow(unused)]
+    pub enum AuthCheckResult {
+        /// The credentials could be used to make a call to SVR service by the user
+        /// associated with the `CheckSvrCredentialsRequest.number` phone number.
+        Match,
+        /// The credentials were generated by a different user.
+        NoMatch,
+        /// This status indicates that the corresponding credentials token should no longer be used.
+        /// This may be because it has expired or invalid, but it can also mean that there is a more
+        /// recent token in the request which should be used instead.
+        Invalid,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::api::purchase::PaymentProvider,
+        ffi_nice_type = "PaymentProvider",
+        jni_nice_type = "org.signal.libsignal.net.PaymentProvider",
+    )]
+    #[allow(unused)]
+    pub enum PaymentProviderInternal {
+        GooglePlayBilling,
+        AppleAppStore,
+        Stripe,
+        Braintree,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::api::purchase::PaymentMethod,
+        ffi_nice_type = "PaymentMethod",
+        jni_nice_type = "org.signal.libsignal.net.PaymentMethod",
+    )]
+    #[allow(unused)]
+    pub enum PaymentMethodInternal {
+        Card,
+        SepaDebit,
+        Ideal,
+        PayPal,
+        GooglePlayBilling,
+        AppleAppStore,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::api::purchase::ChargeFailure,
+        ffi_nice_type = "ChargeFailure",
+        jni_nice_type = "org.signal.libsignal.net.ChargeFailure",
+        node = false,
+    )]
+    #[allow(unused)]
+    pub struct ChargeFailure {
+        pub processor: libsignal_net_chat::api::purchase::PaymentProvider,
+        pub code: String,
+        pub message: String,
+        pub outcome_network_status: Option<String>,
+        pub outcome_reason: Option<String>,
+        pub outcome_type: Option<String>,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::credentials::SenderCertificates,
+        arg = false,
+        ffi_nice_type = "SenderCertificates",
+        jni_nice_type = "org.signal.libsignal.net.SenderCertificates"
+    )]
+    #[allow(unused)]
+    struct SenderCertificatesInternal {
+        pub with_e164: Option<libsignal_protocol::SenderCertificate>,
+        pub without_e164: libsignal_protocol::SenderCertificate,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::devices::LinkedDevice,
+        ffi_nice_type = "LinkedDevice",
+        jni_nice_type = "org.signal.libsignal.net.LinkedDevice",
+    )]
     #[allow(unused)]
     pub struct LinkedDeviceInternal {
         pub id: DeviceId,
@@ -1121,31 +1749,24 @@ pub mod remote_derives {
         pub created_at_ciphertext: Vec<u8>,
     }
 
-    #[derive(BridgedAsValue)]
+    #[derive(BridgedAsValue, StructuralFrom)]
+    #[structural_from(libsignal_net_chat::grpc::backups::ListMediaItem)]
+    #[bridge(
+        arg = false,
+        jni_nice_type = "org.signal.libsignal.net.ListBackupMediaResponse.Item"
+    )]
     pub struct ListMediaItem {
-        pub cdn: i32,
+        pub cdn: AsType<u32, i32, { str_as_int("cdn") }>,
         pub media_id: [u8; MEDIA_ID_LEN],
-        pub object_length: i64,
-    }
-
-    impl From<libsignal_net_chat::grpc::backups::ListMediaItem> for ListMediaItem {
-        fn from(value: libsignal_net_chat::grpc::backups::ListMediaItem) -> Self {
-            let libsignal_net_chat::grpc::backups::ListMediaItem {
-                cdn,
-                media_id,
-                object_length,
-            } = value;
-            Self {
-                cdn: cdn.try_into().expect("CDN numbers are small"),
-                media_id,
-                object_length: object_length.try_into().expect("object lengths fit in i64"),
-            }
-        }
+        pub object_length: AsType<u64, i64, { str_as_int("objectLength") }>,
     }
 
     #[derive(BridgedAsValue, StructuralFrom)]
     #[structural_from(libsignal_net_chat::grpc::backups::ListMediaResponse)]
-    #[bridge(arg = false)]
+    #[bridge(
+        arg = false,
+        jni_nice_type = "org.signal.libsignal.net.ListBackupMediaResponse"
+    )]
     pub struct ListMediaResponse {
         /// The requested page of items.
         pub items: BridgeVec<ListMediaItem>,
@@ -1164,6 +1785,630 @@ pub mod remote_derives {
         /// all objects have been listed.
         pub cursor: Option<String>,
     }
+
+    #[derive(BridgedAsValue, StructuralFrom)]
+    #[structural_from(libsignal_net_chat::grpc::call_quality::CallQualitySurvey, into)]
+    #[bridge(
+        ffi_nice_type = "CallQualitySurvey",
+        jni_nice_type = "org.signal.libsignal.net.CallQualitySurvey"
+    )]
+    pub struct CallQualitySurveyInternal {
+        /// Indicates whether the caller was generally satisfied with the quality of
+        /// the call
+        pub user_satisfied: bool,
+
+        /// A list of call quality issues selected by the caller
+        pub call_quality_issues: BridgeVec<String>,
+
+        /// A free-form description of any additional issues as written by the caller
+        pub additional_issues_description: Option<String>,
+
+        /// A URL for a set of debug logs associated with the call if the caller chose
+        /// to submit debug logs
+        pub debug_log_url: Option<String>,
+
+        /// The time at which the call started in milliseconds since the epoch
+        pub start_timestamp: Timestamp,
+
+        /// The time at which the call ended in milliseconds since the epoch
+        pub end_timestamp: Timestamp,
+
+        /// The type of call, note that direct voice calls can become video calls and
+        /// vice versa, and this field indicates which mode was selected at call
+        /// initiation time. At the time of writing, expected call types are
+        /// "direct_voice", "direct_video", "group", and "call_link".
+        pub call_type: String,
+
+        /// Indicates whether the call completed without error or if it terminated
+        /// abnormally
+        pub success: bool,
+
+        /// A client-defined, but human-readable reason for call termination
+        pub call_end_reason: String,
+
+        /// The median round-trip time, measured in milliseconds, for STUN/ICE packets
+        /// (i.e. connection maintenance and establishment)
+        pub connection_rtt_median: Option<f32>,
+
+        /// The median round-trip time, measured in milliseconds, for RTP/RTCP packets
+        /// for audio streams
+        pub audio_rtt_median: Option<f32>,
+
+        /// The median round-trip time, measured in milliseconds, for RTP/RTCP packets
+        /// for video streams
+        pub video_rtt_median: Option<f32>,
+
+        /// The median jitter for audio streams, measured in milliseconds, for the
+        /// duration of the call as measured by the client submitting the survey
+        pub audio_recv_jitter_median: Option<f32>,
+
+        /// The median jitter for video streams, measured in milliseconds, for the
+        /// duration of the call as measured by the client submitting the survey
+        pub video_recv_jitter_median: Option<f32>,
+
+        /// The median jitter for audio streams, measured in milliseconds, for the
+        /// duration of the call as measured by the remote endpoint in the call (either
+        /// the peer of the client submitting the survey in a direct call or the SFU in
+        /// a group call)
+        pub audio_send_jitter_median: Option<f32>,
+
+        /// The median jitter for video streams, measured in milliseconds, for the
+        /// duration of the call as measured by the remote endpoint in the call (either
+        /// the peer of the client submitting the survey in a direct call or the SFU in
+        /// a group call)
+        pub video_send_jitter_median: Option<f32>,
+
+        /// The fraction of audio packets lost over the duration of the call as
+        /// measured by the client submitting the survey
+        pub audio_recv_packet_loss_fraction: Option<f32>,
+
+        /// The fraction of video packets lost over the duration of the call as
+        /// measured by the client submitting the survey
+        pub video_recv_packet_loss_fraction: Option<f32>,
+
+        /// The fraction of audio packets lost over the duration of the call as
+        /// measured by the remote endpoint in the call (either the peer of the client
+        /// submitting the survey in a direct call or the SFU in a group call)
+        pub audio_send_packet_loss_fraction: Option<f32>,
+
+        /// The fraction of video packets lost over the duration of the call as
+        /// measured by the remote endpoint in the call (either the peer of the client
+        /// submitting the survey in a direct call or the SFU in a group call)
+        pub video_send_packet_loss_fraction: Option<f32>,
+
+        /// Machine-generated telemetry from the call, this is a serialized protobuf
+        /// entity generated (and, critically, explained to the user!) by the calling
+        /// library
+        pub call_telemetry: Option<Vec<u8>>,
+
+        /// A hash of a call ID (shared between clients and never sent to the calling
+        /// server) that can be used to correlate survey responses from multiple
+        /// participants in a call.
+        pub call_id_hash: Option<Vec<u8>>,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::devices::DeviceCapability,
+        ffi_nice_type = "DeviceCapability",
+    )]
+    #[allow(unused)]
+    pub enum DeviceCapabilityInternal {
+        Storage,
+        Transfer,
+        AttachmentBackfill,
+        SparsePostQuantumRatchet,
+        UsernameChangeSyncMessage,
+        OptionalPhoneNumber,
+        ReplyPrivately,
+        ContactDelete,
+        AdminRemoveAndDelete,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::donations::BadgeVisibility,
+        ffi_nice_type = "BadgeVisibility",
+        jni_nice_type = "org.signal.libsignal.net.BadgeVisibility",
+    )]
+    #[allow(unused)]
+    pub enum BadgeVisibility {
+        DoNotSet,
+        SetVisible,
+        SetPrimary,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::api::S3UploadForm,
+        ffi_nice_type = "S3UploadForm",
+        jni_nice_type = "org.signal.libsignal.net.S3UploadForm"
+    )]
+    #[allow(unused)]
+    struct S3UploadFormInternal {
+        pub key: String,
+        pub credential: String,
+        pub acl: String,
+        pub algorithm: String,
+        pub date: String,
+        pub policy: String,
+        pub signature: String,
+    }
+
+    #[derive(BridgedAsValue, StructuralFrom)]
+    #[structural_from(libsignal_net_chat::grpc::stickers::GetStickerUploadFormsResponse)]
+    #[bridge(
+        arg = false,
+        ffi_nice_type = "GetStickerUploadFormsResponse",
+        jni_nice_type = "org.signal.libsignal.net.GetStickerUploadFormsResponse"
+    )]
+    pub struct GetStickerUploadFormsResponse {
+        pub pack_id: String,
+        pub manifest_upload_form: S3UploadForm,
+        pub sticker_upload_forms: BridgeVec<S3UploadForm>,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        // TODO: no ffi_nice_type because we want to use UInt32 for the TOTP password there.
+        jni_nice_type = "org.signal.libsignal.net.MfaVerificationCredential"
+    )]
+    pub enum BridgeMfaVerificationCredential {
+        Totp { password: i32 },
+        WebAuthn { json: String },
+    }
+    impl From<BridgeMfaVerificationCredential>
+        for libsignal_net_chat::grpc::accounts::MfaVerificationCredential
+    {
+        fn from(value: BridgeMfaVerificationCredential) -> Self {
+            match value {
+                BridgeMfaVerificationCredential::Totp { password } => Self::Totp {
+                    password: password.try_into().expect("TOTP passwords are 6 digits"),
+                },
+                BridgeMfaVerificationCredential::WebAuthn { json } => Self::WebAuthn { json },
+            }
+        }
+    }
+    impl From<libsignal_net_chat::grpc::accounts::MfaVerificationCredential>
+        for BridgeMfaVerificationCredential
+    {
+        fn from(value: libsignal_net_chat::grpc::accounts::MfaVerificationCredential) -> Self {
+            type OriginalCredential = libsignal_net_chat::grpc::accounts::MfaVerificationCredential;
+            match value {
+                OriginalCredential::Totp { password } => Self::Totp {
+                    password: password.try_into().expect("TOTP passwords are 6 digits"),
+                },
+                OriginalCredential::WebAuthn { json } => Self::WebAuthn { json },
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        arg = false,
+        ffi_nice_type = "StartMfaVerificationResponse",
+        jni_nice_type = "org.signal.libsignal.net.StartMfaVerificationResponse"
+    )]
+    pub struct StartMfaVerificationResponse {
+        pub has_totp: bool,
+        pub webauthn_params: Option<BridgeWebAuthnAuthenticationParameters>,
+    }
+
+    impl From<libsignal_net_chat::grpc::accounts::StartMfaVerificationResponse>
+        for StartMfaVerificationResponse
+    {
+        fn from(value: libsignal_net_chat::grpc::accounts::StartMfaVerificationResponse) -> Self {
+            let libsignal_net_chat::grpc::accounts::StartMfaVerificationResponse {
+                has_totp,
+                webauthn_params,
+            } = value;
+            Self {
+                has_totp,
+                webauthn_params: webauthn_params.map(Into::into),
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        arg = false,
+        ffi_nice_type = "WebAuthnAuthenticationParameters",
+        jni_nice_type = "org.signal.libsignal.net.WebAuthnAuthenticationParameters"
+    )]
+    pub struct BridgeWebAuthnAuthenticationParameters {
+        pub challenge: Vec<u8>,
+        pub timeout_seconds: i32,
+        pub allowed_credential_ids: BridgeVec<Vec<u8>>,
+    }
+
+    impl From<libsignal_net_chat::grpc::accounts::WebAuthnAuthenticationParameters>
+        for BridgeWebAuthnAuthenticationParameters
+    {
+        fn from(
+            value: libsignal_net_chat::grpc::accounts::WebAuthnAuthenticationParameters,
+        ) -> Self {
+            let libsignal_net_chat::grpc::accounts::WebAuthnAuthenticationParameters {
+                challenge,
+                timeout,
+                allowed_credential_ids,
+            } = value;
+            Self {
+                challenge,
+                timeout_seconds: timeout.as_secs().try_into().expect("timeouts are short"),
+                allowed_credential_ids: allowed_credential_ids.into(),
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::accounts::AccountDataReport,
+        arg = false,
+        ffi_nice_type = "AccountDataReport",
+        jni_nice_type = "org.signal.libsignal.net.AccountDataReport"
+    )]
+    #[allow(unused)]
+    struct AccountDataReportInternal {
+        pub json: String,
+        pub text: String,
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        arg = false,
+        ffi_nice_type = "AccountEntitlements",
+        jni_nice_type = "org.signal.libsignal.net.AccountEntitlements"
+    )]
+    pub struct AccountEntitlements {
+        pub badges: BridgeVec<BadgeEntitlement>,
+        pub backup: Option<BackupEntitlement>,
+    }
+
+    impl From<libsignal_net_chat::grpc::accounts::AccountEntitlements> for AccountEntitlements {
+        fn from(value: libsignal_net_chat::grpc::accounts::AccountEntitlements) -> Self {
+            let libsignal_net_chat::grpc::accounts::AccountEntitlements { badges, backup } = value;
+            AccountEntitlements {
+                badges: badges.into(),
+                backup: backup.map(Into::into),
+            }
+        }
+    }
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        ffi_nice_type = "BadgeEntitlement",
+        jni_nice_type = "org.signal.libsignal.net.BadgeEntitlement"
+    )]
+    pub struct BadgeEntitlement {
+        pub badge_id: String,
+        pub expiration: libsignal_protocol::Timestamp,
+        pub visible: bool,
+    }
+
+    impl From<libsignal_net_chat::grpc::accounts::BadgeEntitlement> for BadgeEntitlement {
+        fn from(value: libsignal_net_chat::grpc::accounts::BadgeEntitlement) -> Self {
+            let libsignal_net_chat::grpc::accounts::BadgeEntitlement {
+                badge_id,
+                expiration,
+                visible,
+            } = value;
+            Self {
+                badge_id,
+                expiration: expiration
+                    .try_into()
+                    .expect("expiration is not too far in the future"),
+                visible,
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        ffi_nice_type = "BackupEntitlement",
+        jni_nice_type = "org.signal.libsignal.net.BackupEntitlement"
+    )]
+    pub struct BackupEntitlement {
+        pub level: i64, /* zkgroup::ReceiptLevel */
+        pub expiration: libsignal_protocol::Timestamp,
+    }
+
+    impl From<libsignal_net_chat::grpc::accounts::BackupEntitlement> for BackupEntitlement {
+        fn from(value: libsignal_net_chat::grpc::accounts::BackupEntitlement) -> Self {
+            let libsignal_net_chat::grpc::accounts::BackupEntitlement { level, expiration } = value;
+            Self {
+                // Preserve all bits for zkgroup receipt levels.
+                level: level as i64,
+                expiration: expiration
+                    .try_into()
+                    .expect("expiration is not too far in the future"),
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::accounts::ChallengeAnswer,
+        ffi_nice_type = "ChallengeAnswer",
+    )]
+    #[allow(unused)]
+    enum BridgeChallengeAnswer {
+        Push(String),
+        Captcha(String),
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        arg = false,
+        ffi_nice_type = "PurchaseProductConfiguration",
+        jni_nice_type = "org.signal.libsignal.net.PurchaseProductConfiguration"
+    )]
+    pub struct PurchaseProductConfiguration {
+        /// Map of lower-cased ISO 3-letter currency codes to currency-specific configuration
+        pub currencies: HashMap<String, CurrencyConfiguration>,
+        /// Map of numeric donation level IDs to level-specific badge configuration
+        pub badge_levels: ReceiptLevelHashMap<BadgeLevelConfiguration>,
+        /// Configuration for backup subscription options
+        pub backup: BackupConfiguration,
+        /// Maximum value of a one-time SEPA donation, in EUR [minor units](https://docs.stripe.com/currencies#minor-units)
+        pub sepa_maximum_euros: U53,
+        /// Configuration for one-time Signal Login purchases
+        pub login: LoginConfiguration,
+    }
+
+    impl From<libsignal_net_chat::grpc::subscriptions::PurchaseProductConfiguration>
+        for PurchaseProductConfiguration
+    {
+        fn from(
+            value: libsignal_net_chat::grpc::subscriptions::PurchaseProductConfiguration,
+        ) -> Self {
+            let libsignal_net_chat::grpc::subscriptions::PurchaseProductConfiguration {
+                currencies,
+                badge_levels,
+                backup,
+                sepa_maximum_euros,
+                login,
+            } = value;
+            Self {
+                currencies: currencies.into_iter().map(|(k, v)| (k, v.into())).collect(),
+                badge_levels: badge_levels
+                    .into_iter()
+                    .map(|(level, config)| (level, config.into()))
+                    .collect(),
+                backup: backup.into(),
+                sepa_maximum_euros: sepa_maximum_euros
+                    .try_into()
+                    .expect("currency amounts fit in U53"),
+                login: login.into(),
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        arg = false,
+        ffi_nice_type = "PurchaseProductConfiguration.CurrencyConfiguration",
+        jni_nice_type = "org.signal.libsignal.net.PurchaseProductConfiguration.CurrencyConfiguration"
+    )]
+    pub struct CurrencyConfiguration {
+        /// Minimum one-time donation in the currency's minor unit
+        pub minimum: U53,
+        /// Map of one-time donation level IDs to suggested amounts
+        pub one_time_donation_amounts: ReceiptLevelHashMap<Vec<U53>>,
+        /// Map of subscription level IDs to the amount charged in the currency's minor unit
+        pub subscription_amounts: ReceiptLevelHashMap<U53>,
+        /// Map of backup subscription level IDs to the amount charged in the currency's minor unit
+        pub backup_subscription_amounts: ReceiptLevelHashMap<U53>,
+        pub supported_payment_methods: BridgeVec<libsignal_net_chat::api::purchase::PaymentMethod>,
+    }
+
+    impl From<libsignal_net_chat::grpc::subscriptions::CurrencyConfiguration>
+        for CurrencyConfiguration
+    {
+        fn from(value: libsignal_net_chat::grpc::subscriptions::CurrencyConfiguration) -> Self {
+            let libsignal_net_chat::grpc::subscriptions::CurrencyConfiguration {
+                minimum,
+                one_time_donation_amounts,
+                subscription_amounts,
+                backup_subscription_amounts,
+                supported_payment_methods,
+            } = value;
+            Self {
+                minimum: minimum.try_into().expect("currency amounts fit in U53"),
+                one_time_donation_amounts: one_time_donation_amounts
+                    .into_iter()
+                    .map(|(level, amounts)| {
+                        (
+                            level,
+                            amounts
+                                .into_iter()
+                                .map(|amt| amt.try_into().expect("currency amounts fit in U53"))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                subscription_amounts: subscription_amounts
+                    .into_iter()
+                    .map(|(level, amount)| {
+                        (
+                            level,
+                            amount.try_into().expect("currency amounts fit in U53"),
+                        )
+                    })
+                    .collect(),
+                backup_subscription_amounts: backup_subscription_amounts
+                    .into_iter()
+                    .map(|(level, amount)| {
+                        (
+                            level,
+                            amount.try_into().expect("currency amounts fit in U53"),
+                        )
+                    })
+                    .collect(),
+                supported_payment_methods: supported_payment_methods.into(),
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        arg = false,
+        ffi_nice_type = "PurchaseProductConfiguration.BadgeLevelConfiguration",
+        jni_nice_type = "org.signal.libsignal.net.PurchaseProductConfiguration.BadgeLevelConfiguration"
+    )]
+    pub struct BadgeLevelConfiguration {
+        /// The ID of the badge awarded at this level. Resolve to full badge details
+        /// via RemoteConfiguration.GetBadges.
+        pub badge_id: String,
+
+        /// The duration for which a badge is valid. Present only for
+        /// one-time (boost, gift) badges
+        pub badge_duration_seconds: Option<U31>,
+    }
+
+    impl From<libsignal_net_chat::grpc::subscriptions::BadgeLevelConfiguration>
+        for BadgeLevelConfiguration
+    {
+        fn from(value: libsignal_net_chat::grpc::subscriptions::BadgeLevelConfiguration) -> Self {
+            let libsignal_net_chat::grpc::subscriptions::BadgeLevelConfiguration {
+                badge_id,
+                badge_duration,
+            } = value;
+            Self {
+                badge_id,
+                badge_duration_seconds: badge_duration.map(|duration| {
+                    duration
+                        .as_secs()
+                        .try_into()
+                        .expect("no one-time badge duration is multiple decades")
+                }),
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        arg = false,
+        ffi_nice_type = "PurchaseProductConfiguration.BackupConfiguration",
+        jni_nice_type = "org.signal.libsignal.net.PurchaseProductConfiguration.BackupConfiguration"
+    )]
+    pub struct BackupConfiguration {
+        /// A map of numeric backup level IDs to level-specific backup configuration
+        pub levels: ReceiptLevelHashMap<BackupLevelConfiguration>,
+        /// The number of days of media a free tier backup user gets
+        pub free_tier_media_days: U31,
+    }
+
+    impl From<libsignal_net_chat::grpc::subscriptions::BackupConfiguration> for BackupConfiguration {
+        fn from(value: libsignal_net_chat::grpc::subscriptions::BackupConfiguration) -> Self {
+            let libsignal_net_chat::grpc::subscriptions::BackupConfiguration {
+                levels,
+                free_tier_media_days,
+            } = value;
+            Self {
+                levels: levels
+                    .into_iter()
+                    .map(|(level, config)| (level, config.into()))
+                    .collect(),
+                free_tier_media_days: free_tier_media_days
+                    .try_into()
+                    .expect("durations in days fit in U31"),
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        arg = false,
+        ffi_nice_type = "PurchaseProductConfiguration.BackupLevelConfiguration",
+        jni_nice_type = "org.signal.libsignal.net.PurchaseProductConfiguration.BackupLevelConfiguration"
+    )]
+    pub struct BackupLevelConfiguration {
+        /// The amount of media storage in bytes that a paying subscriber may store
+        pub storage_allowance_bytes: U53,
+        /// The play billing productID associated with this backup level
+        pub play_product_id: String,
+        /// The duration, in days, for which your backed up media is retained on the server after
+        /// you stop refreshing with a paid credential
+        pub media_ttl_days: U31,
+    }
+
+    impl From<libsignal_net_chat::grpc::subscriptions::BackupLevelConfiguration>
+        for BackupLevelConfiguration
+    {
+        fn from(value: libsignal_net_chat::grpc::subscriptions::BackupLevelConfiguration) -> Self {
+            let libsignal_net_chat::grpc::subscriptions::BackupLevelConfiguration {
+                storage_allowance_bytes,
+                play_product_id,
+                media_ttl_days,
+            } = value;
+            Self {
+                storage_allowance_bytes: storage_allowance_bytes
+                    .try_into()
+                    .expect("storage sizes fit in i64"),
+                play_product_id,
+                media_ttl_days: media_ttl_days
+                    .try_into()
+                    .expect("durations in days fit in i64"),
+            }
+        }
+    }
+
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        arg = false,
+        ffi_nice_type = "PurchaseProductConfiguration.LoginConfiguration",
+        jni_nice_type = "org.signal.libsignal.net.PurchaseProductConfiguration.LoginConfiguration"
+    )]
+    pub struct LoginConfiguration {
+        /// The receipt level associated with a Signal Login purchase
+        pub level: i64,
+        /// The play billing productID associated with a Signal Login purchase
+        pub play_product_id: String,
+        /// The play billing optionID to use to purchase a Signal Login
+        pub play_option_id: String,
+        /// The App Store productID associated with a Signal Login purchase
+        pub app_store_product_id: String,
+    }
+
+    impl From<libsignal_net_chat::grpc::subscriptions::LoginConfiguration> for LoginConfiguration {
+        fn from(value: libsignal_net_chat::grpc::subscriptions::LoginConfiguration) -> Self {
+            let libsignal_net_chat::grpc::subscriptions::LoginConfiguration {
+                level,
+                play_product_id,
+                play_option_id,
+                app_store_product_id,
+            } = value;
+            Self {
+                // Preserve all bits
+                level: level as i64,
+                play_product_id,
+                play_option_id,
+                app_store_product_id,
+            }
+        }
+    }
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::one_time_donations::StripePaymentMethod,
+        jni_nice_type="org.signal.libsignal.net.StripePaymentMethod",
+        ffi_nice_type="StripePaymentMethod",
+    )]
+    #[allow(unused)]
+    enum StripePaymentMethod {
+        Card,
+        SepaDebit,
+        Ideal,
+    }
+    #[derive(BridgedAsValue)]
+    #[bridge(
+        remote = libsignal_net_chat::grpc::one_time_donations::OneTimeBoostLevel,
+        jni_nice_type="org.signal.libsignal.net.OneTimeBoostLevel",
+        ffi_nice_type="OneTimeBoostLevel",
+    )]
+    #[allow(unused)]
+    enum OneTimeBoostLevel {
+        OneTime,
+        GiftDonation,
+    }
 }
 
 #[cfg(test)]
@@ -1171,6 +2416,7 @@ mod test {
     use std::sync::Arc;
 
     use assert_matches::assert_matches;
+    use libsignal_net_chat::grpc::accounts::MfaKeyId;
     use test_case::test_case;
 
     use super::*;
@@ -1194,6 +2440,177 @@ mod test {
     #[test_case("a" => None)]
     fn test_parse_username(input: &str) -> Option<(libsignal_core::Aci, libsignal_core::DeviceId)> {
         AuthenticatedChatConnection::parse_username(input)
+    }
+
+    #[test]
+    fn invalid_mfa_metadata_is_bridged_as_unreadable() {
+        let bridged = BridgeConfirmedMfaKey::from(ConfirmedMfaKey {
+            id: MfaKeyId::try_from(1).expect("in range"),
+            metadata: Err(InvalidMfaMetadata),
+            kind: MfaKeyKind::Totp,
+        });
+        assert!(matches!(
+            bridged.metadata,
+            BridgeConfirmedMfaKeyMetadata::Unreadable
+        ));
+        assert_eq!(bridged.kind, BridgeMfaKeyKind::Totp);
+    }
+
+    #[test]
+    fn unknown_mfa_key_kind_is_bridged_as_unknown() {
+        let bridged = BridgeConfirmedMfaKey::from(ConfirmedMfaKey {
+            id: MfaKeyId::try_from(1).expect("in range"),
+            metadata: Err(InvalidMfaMetadata),
+            kind: MfaKeyKind::Unknown,
+        });
+        assert_eq!(bridged.kind, BridgeMfaKeyKind::Unknown);
+    }
+
+    /// A gRPC service that reports when a request arrives, never responds, and reports when the
+    /// pending response is dropped.
+    #[derive(Clone)]
+    struct NeverRespondingService {
+        requested: tokio::sync::mpsc::UnboundedSender<()>,
+        dropped: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    struct SendOnDrop(tokio::sync::mpsc::UnboundedSender<()>);
+
+    impl Drop for SendOnDrop {
+        fn drop(&mut self) {
+            _ = self.0.send(());
+        }
+    }
+
+    impl tower_service::Service<http::Request<tonic::body::Body>> for NeverRespondingService {
+        type Response = http::Response<http_body_util::Empty<bytes::Bytes>>;
+        type Error = std::convert::Infallible;
+        type Future = std::pin::Pin<
+            Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>,
+        >;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _request: http::Request<tonic::body::Body>) -> Self::Future {
+            _ = self.requested.send(());
+            let dropped = SendOnDrop(self.dropped.clone());
+            Box::pin(async move {
+                let _dropped = dropped;
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn provisioning_session_close_with_call_in_flight() {
+        let (requested_tx, mut requested_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = Arc::new(ProvisioningSession::new(
+            libsignal_net_chat::api::Unauth(NeverRespondingService {
+                requested: requested_tx,
+                dropped: dropped_tx,
+            })
+            .open_provisioning_session(
+                &mut rand::rng(),
+                libsignal_provisioning::ProvisioningType::Link,
+            ),
+        ));
+
+        let qr_code_contents_task = tokio::task::spawn({
+            let session = session.clone();
+            async move { session.qr_code_contents().await }
+        });
+        // Wait until the session has sent its request, so the call holds the lock.
+        requested_rx.recv().await.expect("request sent");
+
+        // Close from an "app" thread, the way a bridge_fn would be called.
+        let (close_done_tx, close_done_rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn({
+            let session = session.clone();
+            move || {
+                session.close();
+                _ = close_done_tx.send(());
+            }
+        });
+        () = tokio::time::timeout(Duration::from_secs(1), close_done_rx)
+            .await
+            .expect("close() should return promptly even with a call in flight")
+            .expect("should have been explicitly signalled");
+
+        let result = tokio::time::timeout(Duration::from_secs(1), qr_code_contents_task)
+            .await
+            .expect("in-flight call should resolve once closed")
+            .expect("should not have panicked");
+        assert_matches!(
+            result,
+            Err(RequestOrArgumentError::Request(RequestError::Timeout))
+        );
+
+        // Closing dropped the session, and with it the server stream.
+        () = tokio::time::timeout(Duration::from_secs(1), dropped_rx.recv())
+            .await
+            .expect("stream should be dropped promptly")
+            .expect("should have been explicitly signalled");
+
+        // Later calls fail too.
+        assert_matches!(
+            session.qr_code_contents().await,
+            Err(RequestOrArgumentError::Request(RequestError::Timeout))
+        );
+        assert_matches!(
+            session.provision_message().await,
+            Err(RequestOrArgumentError::Request(RequestError::Timeout))
+        );
+    }
+
+    /// A session that never receives anything from the server.
+    fn never_responding_provisioning_session() -> ProvisioningSession {
+        let (requested_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (dropped_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        ProvisioningSession::new(
+            libsignal_net_chat::api::Unauth(NeverRespondingService {
+                requested: requested_tx,
+                dropped: dropped_tx,
+            })
+            .open_provisioning_session(
+                &mut rand::rng(),
+                libsignal_provisioning::ProvisioningType::Link,
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn provisioning_session_provision_message_before_qr_code_contents() {
+        let session = never_responding_provisioning_session();
+        assert_matches!(
+            session.provision_message().await,
+            Err(RequestOrArgumentError::Argument(IllegalArgumentError(message)))
+                if message == "provision_message called before qr_code_contents"
+        );
+        // Calling too early doesn't end the session.
+        assert!(session.session.lock().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn provisioning_session_already_finished() {
+        let session = never_responding_provisioning_session();
+        // As if provision_message had already taken the session.
+        *session.session.lock().await = None;
+        assert_matches!(
+            session.qr_code_contents().await,
+            Err(RequestOrArgumentError::Argument(IllegalArgumentError(message)))
+                if message == "provisioning session already finished"
+        );
+        assert_matches!(
+            session.provision_message().await,
+            Err(RequestOrArgumentError::Argument(IllegalArgumentError(message)))
+                if message == "provisioning session already finished"
+        );
     }
 
     #[tokio::test]

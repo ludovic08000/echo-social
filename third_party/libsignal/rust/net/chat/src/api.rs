@@ -14,10 +14,10 @@ use libsignal_net::infra::errors::RetryLater;
 use ref_cast::RefCast as _;
 
 pub mod backups;
-pub mod keys;
 pub mod keytrans;
 pub mod messages;
 pub mod profiles;
+pub mod purchase;
 pub mod registration;
 pub mod usernames;
 
@@ -27,6 +27,10 @@ pub mod usernames;
 #[derive(derive_more::Deref, ref_cast::RefCast, derive_more::From)]
 #[repr(transparent)]
 pub struct Unauth<T>(pub T);
+
+impl<T> Unauth<T> {
+    pub(crate) const LOG_TAG: &'static str = "unauth";
+}
 
 impl<'a, T> From<&'a T> for &'a Unauth<T> {
     fn from(value: &'a T) -> Self {
@@ -41,6 +45,10 @@ impl<'a, T> From<&'a T> for &'a Unauth<T> {
 #[repr(transparent)]
 pub struct Auth<T>(pub T);
 
+impl<T> Auth<T> {
+    pub(crate) const LOG_TAG: &'static str = "auth";
+}
+
 impl<'a, T> From<&'a T> for &'a Auth<T> {
     fn from(value: &'a T) -> Self {
         Auth::ref_cast(value)
@@ -51,6 +59,10 @@ impl<'a, T> From<&'a T> for &'a Auth<T> {
 #[derive(derive_more::Deref)]
 pub struct Registration<T>(pub T);
 
+impl<T> Registration<T> {
+    pub(crate) const LOG_TAG: &'static str = "reg";
+}
+
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum AllowRateLimitChallenges {
     No,
@@ -60,9 +72,10 @@ pub enum AllowRateLimitChallenges {
 /// Authorization for requests on unauthenticated connections involving other users.
 ///
 /// For multi-recipient messages, see [messages::MultiRecipientSendAuthorization].
+#[derive(Clone)]
 pub enum UserBasedAuthorization {
     AccessKey([u8; zkgroup::ACCESS_KEY_LEN]),
-    Group(zkgroup::groups::GroupSendFullToken),
+    GroupSend(zkgroup::groups::GroupSendFullToken),
     UnrestrictedUnauthenticatedAccess,
 }
 
@@ -133,6 +146,12 @@ impl<D> RequestError<Infallible, D> {
     }
 }
 
+pub(crate) fn unexpected<E>(log_safe: &'static str) -> RequestError<E> {
+    RequestError::Unexpected {
+        log_safe: log_safe.to_owned(),
+    }
+}
+
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 #[cfg_attr(test, derive(Clone))]
 #[ignore_extra_doc_attributes]
@@ -196,6 +215,34 @@ pub struct UploadForm {
     pub signed_upload_url: String,
 }
 
+// The upload form for CDN0 is different because S3 uses a POST-based API.
+#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct S3UploadForm {
+    // The S3 key (i.e. path and filename) for the uploaded file.
+    pub key: String,
+
+    // A scoped credential. Includes the AWS access key, date, region targeted,
+    // and AWS service.
+    pub credential: String,
+
+    // The type of access control for the uploaded file.
+    pub acl: String,
+
+    // The algorithm used to calculate a signature on the S3 policy.
+    pub algorithm: String,
+
+    // The timestamp (formatted as "yyyyMMdd'T'HHmmssX") at which the S3 policy
+    // and signature were generated.
+    pub date: String,
+
+    // The S3 policy (as a base64-encoded JSON string) used to upload the file.
+    pub policy: String,
+
+    // A digital signature (formatted as a hex string) on the S3 policy.
+    pub signature: String,
+}
+
 /// A convenience trait covering all Chat APIs.
 ///
 /// This should be extended to include any new submodules' traits.
@@ -207,7 +254,6 @@ pub struct UploadForm {
 /// UnauthenticatedChatApi generically should accept an arbitrary `T` here.
 pub trait UnauthenticatedChatApi<T>:
     backups::UnauthenticatedChatApi<T>
-    + keys::UnauthenticatedChatApi<T>
     + keytrans::UnauthenticatedChatApi
     + messages::UnauthenticatedChatApi<T>
     + profiles::UnauthenticatedChatApi
@@ -216,7 +262,6 @@ pub trait UnauthenticatedChatApi<T>:
 }
 impl<T, U> UnauthenticatedChatApi<T> for U where
     U: backups::UnauthenticatedChatApi<T>
-        + keys::UnauthenticatedChatApi<T>
         + keytrans::UnauthenticatedChatApi
         + messages::UnauthenticatedChatApi<T>
         + profiles::UnauthenticatedChatApi
@@ -227,7 +272,6 @@ impl<T, U> UnauthenticatedChatApi<T> for U where
 #[cfg(test)]
 pub(crate) mod testutil {
     use const_str::concat_bytes;
-    use data_encoding_macro::base64;
     use rand::SeedableRng as _;
 
     pub const TEST_SELF_ACI: libsignal_core::Aci =
@@ -236,6 +280,36 @@ pub(crate) mod testutil {
     /// A standard RNG used for exact-match tests that (normally) depend on randomness.
     pub(crate) fn fixed_seed_test_rng() -> impl rand::CryptoRng + Send {
         rand_chacha::ChaCha20Rng::seed_from_u64(0)
+    }
+
+    const TEST_RANDOMNESS: [u8; zkgroup::RANDOMNESS_LEN] = zkgroup::TEST_ARRAY_32;
+
+    pub(crate) fn test_server_params() -> (zkgroup::ServerSecretParams, zkgroup::ServerPublicParams)
+    {
+        let secret = zkgroup::ServerSecretParams::generate(TEST_RANDOMNESS);
+        let public = secret.get_public_params();
+        (secret, public)
+    }
+
+    /// A `ReceiptCredentialPresentation` issued by [`test_server_params`].
+    pub(crate) fn valid_receipt_credential_presentation()
+    -> zkgroup::receipts::ReceiptCredentialPresentation {
+        let (secret_params, public_params) = test_server_params();
+
+        let request_context = public_params
+            .create_receipt_credential_request_context(TEST_RANDOMNESS, zkgroup::TEST_ARRAY_16);
+        let response = secret_params.issue_receipt_credential(
+            TEST_RANDOMNESS,
+            &request_context.get_request(),
+            zkgroup::Timestamp::from_epoch_seconds(zkgroup::SECONDS_PER_DAY),
+            6,
+        );
+        public_params.create_receipt_credential_presentation(
+            TEST_RANDOMNESS,
+            &public_params
+                .receive_receipt_credential(&request_context, &response)
+                .expect("valid response"),
+        )
     }
 
     /// A fake `GroupSendFullToken` with a known form for serialization
@@ -251,15 +325,20 @@ pub(crate) mod testutil {
         ))
         .expect("valid (enough)")
     }
+    pub(crate) use super::testutil_for_test_cases::*;
+}
 
-    /// The serialized form of [`structurally_valid_group_send_token`].
+// This isn't marked as #[cfg(test)] since it needs to be used in test_cases
+pub(crate) mod testutil_for_test_cases {
+    use data_encoding_macro::base64;
+    /// The serialized form of `super::testutil::structurally_valid_group_send_token`.
     pub(crate) const SERIALIZED_GROUP_SEND_TOKEN: &[u8] =
         &base64!("ABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABo5c+LAQAA");
 
     #[test]
     fn serialized_group_send_token_is_correct() {
         assert_eq!(
-            &zkgroup::serialize(&structurally_valid_group_send_token()),
+            &zkgroup::serialize(&super::testutil::structurally_valid_group_send_token()),
             SERIALIZED_GROUP_SEND_TOKEN,
         );
     }

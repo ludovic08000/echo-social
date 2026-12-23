@@ -7,7 +7,6 @@
 //! websocket, as implemented in [`libsignal_net::chat`].
 
 mod backups;
-mod keys;
 mod keytrans;
 mod messages;
 mod profiles;
@@ -53,7 +52,7 @@ impl AsHttpHeader for UserBasedAuthorization {
                     .parse()
                     .expect("valid"),
             ),
-            UserBasedAuthorization::Group(token) => (
+            UserBasedAuthorization::GroupSend(token) => (
                 GROUP_SEND_TOKEN_HEADER_NAME,
                 BASE64_STANDARD
                     .encode(zkgroup::serialize(&token))
@@ -102,6 +101,13 @@ pub trait WsConnection: Sync {
         None::<Http2Client<chat::GrpcBody>>
     }
 
+    /// Whether the server may gzip its responses to key transparency requests.
+    ///
+    /// Only relevant when [`Self::grpc_service_to_use_instead`] picks gRPC for those requests.
+    fn offer_compression_for_key_transparency(&self) -> bool {
+        false
+    }
+
     fn self_aci(&self) -> Option<libsignal_core::Aci>;
 }
 
@@ -120,6 +126,10 @@ impl<T: WsConnection> WsConnection for &T {
         message: &'static str,
     ) -> Option<impl GrpcServiceProvider> {
         <T as WsConnection>::grpc_service_to_use_instead(self, message)
+    }
+
+    fn offer_compression_for_key_transparency(&self) -> bool {
+        <T as WsConnection>::offer_compression_for_key_transparency(self)
     }
 
     fn self_aci(&self) -> Option<libsignal_core::Aci> {
@@ -177,11 +187,15 @@ impl WsConnection for chat::ChatConnection {
         match self
             .grpc_overrides()
             .get(message)
-            .unwrap_or(&chat::GrpcOverride::UseWs)
+            .unwrap_or(&chat::GrpcOverride::UseGrpc)
         {
             chat::GrpcOverride::UseGrpc => self.shared_h2_connection(),
             chat::GrpcOverride::UseWs => None,
         }
+    }
+
+    fn offer_compression_for_key_transparency(&self) -> bool {
+        self.offer_compression_for_key_transparency()
     }
 
     fn self_aci(&self) -> Option<libsignal_core::Aci> {
@@ -281,10 +295,10 @@ impl ResponseError {
                     if status.is_server_error() {
                         return RequestError::ServerSideError;
                     }
-                    if status.as_u16() == 429 {
-                        if let Some(retry_later) = extract_retry_later(headers) {
-                            return RequestError::RetryLater(retry_later);
-                        }
+                    if status.as_u16() == 429
+                        && let Some(retry_later) = extract_retry_later(headers)
+                    {
+                        return RequestError::RetryLater(retry_later);
                     }
                     if status.as_u16() == 428
                         && allow_rate_limit_errors == AllowRateLimitChallenges::Yes

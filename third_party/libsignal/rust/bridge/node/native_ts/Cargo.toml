@@ -3,7 +3,8 @@ name = "libsignal-node-native_ts"
 version = "0.1.0"
 authors.workspace = true
 license.workspace = true
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 
 [lints]
 workspace = true
@@ -12,7 +13,7 @@ workspace = true
 libsignal-bridge = { workspace = true, features = ["node", "metadata"] }
 libsignal-bridge-testing = { workspace = true, features = ["node", "metadata"] }
 libsignal-bridge-types = { workspace = true, features = ["node", "metadata"] }
-libsignal-node = { workspace = true, features = ["node", "metadata"] }
+libsignal-node-impl = { workspace = true, features = ["metadata"] }
 
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }

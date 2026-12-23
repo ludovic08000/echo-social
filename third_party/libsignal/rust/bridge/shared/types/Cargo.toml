@@ -8,7 +8,7 @@ name = "libsignal-bridge-types"
 version = "0.1.0"
 authors.workspace = true
 license.workspace = true
-edition = "2024"
+edition.workspace = true
 rust-version.workspace = true
 
 [lints]
@@ -25,7 +25,9 @@ libsignal-keytrans = { workspace = true }
 libsignal-message-backup = { workspace = true, features = ["json"] }
 libsignal-net = { workspace = true }
 libsignal-net-chat = { workspace = true }
+libsignal-net-grpc = { workspace = true }
 libsignal-protocol = { workspace = true }
+libsignal-provisioning = { workspace = true }
 libsignal-svrb = { workspace = true }
 signal-crypto = { workspace = true }
 signal-media = { workspace = true, optional = true }
@@ -59,6 +61,7 @@ static_assertions = { workspace = true }
 strum = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+typenum = { workspace = true, features = ["const-generics"] }
 uuid = { workspace = true }
 visibility = { workspace = true }
 zerocopy = { workspace = true }
@@ -75,10 +78,14 @@ simd_cesu8 = { workspace = true, optional = true }
 [dev-dependencies]
 libsignal-net-grpc = { workspace = true }
 
+hex = { workspace = true }
+http-body-util = { workspace = true }
 libc = { workspace = true }
 nonzero_ext = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "time", "macros"] }
+tonic = { workspace = true }
+tower-service = { workspace = true }
 
 [features]
 ffi = []

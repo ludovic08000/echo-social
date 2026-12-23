@@ -28,6 +28,11 @@ pub unsafe extern "C" fn signal_print_ptr(p: *const std::ffi::c_void) {
     println!("In rust that's {p:?}");
 }
 
+// Referenced by LibSignalClient so a Swift/Rust version mismatch causes linking to fail.
+#[unsafe(no_mangle)]
+#[c_export]
+pub extern "C" fn signal_ffi_version_0_110_0() {}
+
 #[unsafe(no_mangle)]
 #[c_export]
 pub unsafe extern "C" fn signal_free_string(buf: *const c_char) {
@@ -54,7 +59,7 @@ pub unsafe extern "C" fn signal_free_buffer(buf: *const c_uchar, buf_len: usize)
 #[unsafe(no_mangle)]
 #[c_export]
 pub unsafe extern "C" fn signal_free_owned_buffer_of_max_aligned(
-    buffer: OwnedBufferOfMaxAligned<std::ffi::c_void>,
+    buffer: OwnedBufferOfMaxAlignedErased,
 ) {
     if buffer.base.is_null() || buffer.size_bytes == 0 {
         return;

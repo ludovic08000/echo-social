@@ -33,14 +33,19 @@ use libsignal_net_chat::api::backups::{BackupAuthCredentialRejected, GetUploadFo
 use libsignal_net_chat::api::messages::UploadTooLarge;
 use libsignal_net_chat::api::{RateLimitChallenge, RequestError as ChatRequestError};
 use libsignal_net_chat::grpc::devices::DeviceIdNotFoundInAccount;
+use libsignal_net_chat::grpc::one_time_donations::CreateStripeBoostError;
+use libsignal_net_chat::grpc::profiles::{
+    AuthGetProfileError, SetProfileError, UnauthGetProfileError,
+};
 use libsignal_net_chat::grpc::usernames::UsernameNotAvailable;
+use libsignal_net_chat::grpc::{login_purchase, subscriptions};
 use libsignal_protocol::*;
 use signal_crypto::Error as SignalCryptoError;
 use usernames::{UsernameError, UsernameLinkError};
 use zkgroup::{ZkGroupDeserializationFailure, ZkGroupVerificationFailure};
 
 use crate::net::cdsi::CdsiError;
-use crate::support::{IllegalArgumentError, ResultLike, WithContext};
+use crate::support::{IllegalArgumentError, WithContext};
 
 #[macro_use]
 mod args;
@@ -67,9 +72,6 @@ pub use futures::*;
 
 mod io;
 pub use io::*;
-
-mod storage;
-pub use storage::*;
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(transparent)]
@@ -116,7 +118,7 @@ macro_rules! jni_custom_spellings {
                 $kt_spelling.to_string()
             }
         }
-        impl<'a> From<$ident<'a>> for ::jni::JValueOwned<'a> {
+        impl<'a> From<$ident<'a>> for ::jni::objects::JObject<'a> {
             fn from(value: $ident<'a>) -> Self {
                 value.0.into()
             }
@@ -148,6 +150,10 @@ jni_custom_spellings! {
     pub struct JavaSignedPublicPreKey<'a>(pub JObject<'a>);
     #[kt = "SimpleOwner"]
     pub struct JavaSimpleOwner<'a>(pub JObject<'a>);
+    #[kt = "Float?"]
+    pub struct JavaOptionalFloat<'a>(pub JObject<'a>);
+    #[kt = "Boolean?"]
+    pub struct JavaOptionalBoolean<'a>(pub JObject<'a>);
 }
 
 pub type JavaObject<'a> = JObject<'a>;
@@ -281,7 +287,7 @@ impl<'a, A, B> TryFrom<JValueOwned<'a>> for JavaPair<'a, A, B> {
     fn try_from(value: JValueOwned<'a>) -> Result<Self, Self::Error> {
         let type_name = value.type_name();
         Ok(Self::from(value.l().map_err(|_| {
-            BridgeLayerError::UnexpectedJniResultType("method", type_name)
+            BridgeLayerError::unexpected_jni_result_type("method", type_name)
         })?))
     }
 }
@@ -301,17 +307,17 @@ impl JniError for BridgeLayerError {
         &self,
         env: &mut jni::Env<'a>,
     ) -> Result<JObject<'a>, BridgeLayerError> {
-        let class_name = match self {
-            BridgeLayerError::CallbackException(_callback, exception) => {
+        let class_name = match self.as_ref() {
+            BridgeLayerErrorInner::CallbackException(_callback, exception) => {
                 return env
                     .new_local_ref(exception.as_obj())
                     .expect_no_exceptions()
                     .map(Into::into);
             }
 
-            BridgeLayerError::UnexpectedPanic(_)
-            | BridgeLayerError::BadJniParameter(_)
-            | BridgeLayerError::UnexpectedJniResultType(_, _) => {
+            BridgeLayerErrorInner::UnexpectedPanic(_)
+            | BridgeLayerErrorInner::BadJniParameter(_)
+            | BridgeLayerErrorInner::UnexpectedJniResultType(_, _) => {
                 // java.lang.AssertionError has a slightly different signature.
                 let message = new_jstring_from_owned_utf8(env, self.to_string())?;
                 return new_instance(
@@ -321,17 +327,17 @@ impl JniError for BridgeLayerError {
                 );
             }
 
-            BridgeLayerError::NullPointer(_) => ClassName("java.lang.NullPointerException"),
-            BridgeLayerError::BadArgument(_)
-            | BridgeLayerError::IntegerOverflow(_)
-            | BridgeLayerError::IncorrectArrayLength { .. } => {
+            BridgeLayerErrorInner::NullPointer(_) => ClassName("java.lang.NullPointerException"),
+            BridgeLayerErrorInner::BadArgument(_)
+            | BridgeLayerErrorInner::IntegerOverflow(_)
+            | BridgeLayerErrorInner::IncorrectArrayLength { .. } => {
                 ClassName("java.lang.IllegalArgumentException")
             }
 
-            BridgeLayerError::Jni(jni::errors::Error::NoClassDefFound { .. }) => {
+            BridgeLayerErrorInner::Jni(jni::errors::Error::NoClassDefFound { .. }) => {
                 ClassName("java.lang.NoClassDefFoundError")
             }
-            BridgeLayerError::Jni(_) => ClassName("java.lang.RuntimeException"),
+            BridgeLayerErrorInner::Jni(_) => ClassName("java.lang.RuntimeException"),
         };
         make_single_message_throwable(env, self.to_string(), class_name)
     }
@@ -350,7 +356,26 @@ impl JniError for IllegalArgumentError {
     }
 }
 
-impl JniError for GetUploadFormFailure {
+impl MessageOnlyExceptionJniError for GetUploadFormFailure {
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            GetUploadFormFailure::Unauthorized => {
+                ClassName("org.signal.libsignal.net.RequestUnauthorizedException")
+            }
+            GetUploadFormFailure::UploadTooLarge => {
+                ClassName("org.signal.libsignal.net.UploadTooLargeException")
+            }
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError for UploadTooLarge {
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName("org.signal.libsignal.net.UploadTooLargeException")
+    }
+}
+
+impl JniError for login_purchase::ReceiptCredentialError {
     fn to_throwable_impl<'a>(
         &self,
         env: &mut jni::Env<'a>,
@@ -358,41 +383,97 @@ impl JniError for GetUploadFormFailure {
         make_single_message_throwable(
             env,
             self.to_string(),
-            match self {
-                GetUploadFormFailure::Unauthorized => {
-                    ClassName("org.signal.libsignal.net.RequestUnauthorizedException")
+            ClassName(match self {
+                Self::PaymentStillProcessing => {
+                    "org.signal.libsignal.net.ReceiptCredentialException$PaymentStillProcessing"
                 }
-                GetUploadFormFailure::UploadTooLarge => {
-                    ClassName("org.signal.libsignal.net.UploadTooLargeException")
+                Self::PaymentNotFound => {
+                    "org.signal.libsignal.net.ReceiptCredentialException$PaymentNotFound"
                 }
-            },
+                Self::ReceiptAlreadyIssued => {
+                    "org.signal.libsignal.net.ReceiptCredentialException$ReceiptAlreadyIssued"
+                }
+                Self::PaymentRequired { charge_failure } => {
+                    let message = new_jstring_from_owned_utf8(env, self.to_string())?;
+                    let charge_failure = charge_failure
+                        .clone()
+                        .map(|cf| cf.convert_into(env))
+                        .transpose()?
+                        .unwrap_or_default();
+                    return new_instance(
+                        env,
+                        ClassName(
+                            "org.signal.libsignal.net.ReceiptCredentialException$PaymentRequired",
+                        ),
+                        jni_args!((
+                            message => java.lang.String,
+                            charge_failure => org.signal.libsignal.net.ChargeFailure,
+                        ) -> void),
+                    );
+                }
+            }),
+        )
+    }
+}
+#[cfg(feature = "metadata")]
+#[linkme::distributed_slice(crate::metadata::jni::JNI_ITEMS)]
+static _FORCE_ERROR_CLASS_CONVERTERS_TO_BE_EMITTED: crate::metadata::FnWithModule<
+    crate::metadata::jni::KtMetadataContext,
+> = crate::metadata::FnWithModule {
+    module_path: module_path!(),
+    apply: |ctx| {
+        use libsignal_net_chat::api::purchase::ChargeFailure;
+
+        use crate::net::chat::remote_derives::ProfileValidationErrorInternal;
+        ChargeFailure::register_kt_result_converter(ctx);
+        ProfileValidationErrorInternal::register_kt_result_converter(ctx);
+    },
+};
+
+impl JniError for subscriptions::ReceiptCredentialError {
+    fn to_throwable_impl<'a>(
+        &self,
+        env: &mut jni::Env<'a>,
+    ) -> Result<JObject<'a>, BridgeLayerError> {
+        make_single_message_throwable(
+            env,
+            self.to_string(),
+            ClassName(match self {
+                Self::NoPaidInvoice => {
+                    "org.signal.libsignal.net.ReceiptCredentialException$PaymentStillProcessing"
+                }
+                Self::SubscriberNotFound => {
+                    "org.signal.libsignal.net.ReceiptCredentialException$PaymentNotFound"
+                }
+                Self::ReceiptAlreadyIssued => {
+                    "org.signal.libsignal.net.ReceiptCredentialException$ReceiptAlreadyIssued"
+                }
+                Self::PaymentRequired { charge_failure } => {
+                    let message = new_jstring_from_owned_utf8(env, self.to_string())?;
+                    let charge_failure = charge_failure
+                        .clone()
+                        .map(|cf| cf.convert_into(env))
+                        .transpose()?
+                        .unwrap_or_default();
+                    return new_instance(
+                        env,
+                        ClassName(
+                            "org.signal.libsignal.net.ReceiptCredentialException$PaymentRequired",
+                        ),
+                        jni_args!((
+                            message => java.lang.String,
+                            charge_failure => org.signal.libsignal.net.ChargeFailure,
+                        ) -> void),
+                    );
+                }
+            }),
         )
     }
 }
 
-impl JniError for UploadTooLarge {
-    fn to_throwable_impl<'a>(
-        &self,
-        env: &mut jni::Env<'a>,
-    ) -> Result<JObject<'a>, BridgeLayerError> {
-        make_single_message_throwable(
-            env,
-            self.to_string(),
-            ClassName("org.signal.libsignal.net.UploadTooLargeException"),
-        )
-    }
-}
-
-impl JniError for BackupAuthCredentialRejected {
-    fn to_throwable_impl<'a>(
-        &self,
-        env: &mut jni::Env<'a>,
-    ) -> Result<JObject<'a>, BridgeLayerError> {
-        make_single_message_throwable(
-            env,
-            self.to_string(),
-            ClassName("org.signal.libsignal.net.RequestUnauthorizedException"),
-        )
+impl MessageOnlyExceptionJniError for BackupAuthCredentialRejected {
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName("org.signal.libsignal.net.RequestUnauthorizedException")
     }
 }
 
@@ -506,7 +587,8 @@ impl JniError for SignalProtocolError {
             | SignalProtocolError::InvalidMacKeyLength(_)
             | SignalProtocolError::BadKEMKeyType(_)
             | SignalProtocolError::WrongKEMKeyType(_, _)
-            | SignalProtocolError::BadKEMKeyLength(_, _) => {
+            | SignalProtocolError::BadKEMKeyLength(_, _)
+            | SignalProtocolError::BadKEMPublicKey(_) => {
                 ClassName("org.signal.libsignal.protocol.InvalidKeyException")
             }
 
@@ -638,6 +720,24 @@ impl MessageOnlyExceptionJniError for SignalCryptoError {
                 ClassName("org.signal.libsignal.protocol.InvalidKeyException")
             }
             SignalCryptoError::InvalidTag => {
+                ClassName("org.signal.libsignal.protocol.InvalidMessageException")
+            }
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError for libsignal_provisioning::ProvisioningError {
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::InvalidProtobuf
+            | Self::MalformedPubkey
+            | Self::MalformedBody
+            | Self::InvalidBodyVer(_)
+            | Self::NonContributoryKey
+            | Self::InvalidPubkeyVer(_)
+            | Self::InvalidMac
+            | Self::InvalidPadding
+            | Self::InvalidHpkeSealedMessage => {
                 ClassName("org.signal.libsignal.protocol.InvalidMessageException")
             }
         }
@@ -877,17 +977,12 @@ mod registration {
         }
     }
 
-    impl JniError for UpdateSessionError {
-        fn to_throwable_impl<'a>(
-            &self,
-            env: &mut jni::Env<'a>,
-        ) -> Result<JObject<'a>, BridgeLayerError> {
+    impl MessageOnlyExceptionJniError for UpdateSessionError {
+        fn exception_class(&self) -> ClassName<'static> {
             match self {
-                UpdateSessionError::Rejected => make_single_message_throwable(
-                    env,
-                    self.to_string(),
-                    ClassName("org.signal.libsignal.net.RegistrationException"),
-                ),
+                UpdateSessionError::Rejected => {
+                    ClassName("org.signal.libsignal.net.RegistrationException")
+                }
             }
         }
     }
@@ -979,7 +1074,7 @@ mod registration {
                     } = registration_lock;
                     let time_remaining_seconds: i64 =
                         time_remaining.as_secs().try_into().map_err(|_| {
-                            BridgeLayerError::IntegerOverflow(
+                            BridgeLayerError::integer_overflow(
                                 "RegistrationLock.time_remaining_seconds too large".to_owned(),
                             )
                         })?;
@@ -1003,6 +1098,21 @@ mod registration {
                 RegisterAccountError::RegistrationRecoveryVerificationFailed => {
                     ClassName("org.signal.libsignal.net.RegistrationRecoveryFailedException")
                 }
+                RegisterAccountError::RequestRejected => {
+                    ClassName("org.signal.libsignal.net.RegisterAccountRequestRejectedException")
+                }
+                RegisterAccountError::InvalidSession => {
+                    ClassName("org.signal.libsignal.net.RegistrationInvalidSessionException")
+                }
+                RegisterAccountError::InvalidReceipt => {
+                    ClassName("org.signal.libsignal.net.RegistrationInvalidReceiptException")
+                }
+                RegisterAccountError::RecoveryPasswordRequired => ClassName(
+                    "org.signal.libsignal.net.RegistrationRecoveryPasswordRequiredException",
+                ),
+                RegisterAccountError::OneTimePasswordRequired => ClassName(
+                    "org.signal.libsignal.net.RegistrationOneTimePasswordRequiredException",
+                ),
             };
 
             make_single_message_throwable(env, self.to_string(), class_name)
@@ -1117,7 +1227,7 @@ impl JniError for SvrbError {
             SvrbError::RestoreFailed(tries_remaining) => {
                 let message = new_jstring_from_owned_utf8(env, self.to_string())?;
                 let tries_remaining_int: i32 = (*tries_remaining).try_into().map_err(|_| {
-                    BridgeLayerError::IntegerOverflow("tries_remaining too large".to_owned())
+                    BridgeLayerError::integer_overflow("tries_remaining too large".to_owned())
                 })?;
                 new_instance(
                     env,
@@ -1305,31 +1415,65 @@ impl JniError for libsignal_net_chat::api::messages::MultiRecipientSendFailure {
     }
 }
 
-impl JniError for DeviceIdNotFoundInAccount {
-    fn to_throwable_impl<'a>(
-        &self,
-        env: &mut jni::Env<'a>,
-    ) -> Result<JObject<'a>, BridgeLayerError> {
-        let message = self.to_string();
-        make_single_message_throwable(
-            env,
-            message,
-            ClassName("org.signal.libsignal.net.DeviceIdNotFoundException"),
-        )
+impl MessageOnlyExceptionJniError for DeviceIdNotFoundInAccount {
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName("org.signal.libsignal.net.DeviceIdNotFoundException")
     }
 }
 
-impl JniError for UsernameNotAvailable {
-    fn to_throwable_impl<'a>(
-        &self,
-        env: &mut jni::Env<'a>,
-    ) -> Result<JObject<'a>, BridgeLayerError> {
-        let message = self.to_string();
-        make_single_message_throwable(
-            env,
-            message,
-            ClassName("org.signal.libsignal.net.UsernameNotAvailableException"),
-        )
+impl MessageOnlyExceptionJniError
+    for libsignal_net_chat::grpc::provisioning::GetProvisioningPublicKeyError
+{
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::AddressNotFound => {
+                ClassName("org.signal.libsignal.net.ProvisioningAddressNotFoundException")
+            }
+            Self::PublicKeyMismatch => {
+                ClassName("org.signal.libsignal.net.ProvisioningPublicKeyMismatchException")
+            }
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError
+    for libsignal_net_chat::grpc::provisioning::SendProvisioningMessageError
+{
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::AddressNotFound => {
+                ClassName("org.signal.libsignal.net.ProvisioningAddressNotFoundException")
+            }
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError
+    for libsignal_net_chat::grpc::provisioning::ProvisioningSessionExpired
+{
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName("org.signal.libsignal.net.ProvisioningSessionExpiredException")
+    }
+}
+
+impl MessageOnlyExceptionJniError
+    for libsignal_net_chat::grpc::provisioning::ReceiveProvisionMessageError
+{
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::SessionExpired => {
+                ClassName("org.signal.libsignal.net.ProvisioningSessionExpiredException")
+            }
+            Self::InvalidEnvelope => {
+                ClassName("org.signal.libsignal.protocol.InvalidMessageException")
+            }
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError for UsernameNotAvailable {
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName("org.signal.libsignal.net.UsernameNotAvailableException")
     }
 }
 
@@ -1396,23 +1540,32 @@ impl JniError for libsignal_net_chat::api::messages::UnsealedSendFailure {
     }
 }
 
-impl JniError for libsignal_net_chat::api::keys::GetPreKeysFailure {
-    fn to_throwable_impl<'a>(
-        &self,
-        env: &mut jni::Env<'a>,
-    ) -> Result<JObject<'a>, BridgeLayerError> {
-        let message = self.to_string();
+impl MessageOnlyExceptionJniError for libsignal_net_chat::grpc::keys::GetPreKeysFailure {
+    fn exception_class(&self) -> ClassName<'static> {
         match self {
-            Self::Unauthorized => make_single_message_throwable(
-                env,
-                message,
-                ClassName("org.signal.libsignal.net.RequestUnauthorizedException"),
-            ),
-            Self::NotFound => make_single_message_throwable(
-                env,
-                message,
-                ClassName("org.signal.libsignal.net.ServiceIdNotFoundException"),
-            ),
+            Self::Unauthorized => {
+                ClassName("org.signal.libsignal.net.RequestUnauthorizedException")
+            }
+            Self::NotFound => ClassName("org.signal.libsignal.net.ServiceIdNotFoundException"),
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError for libsignal_net_chat::grpc::keys::PreKeysNotFound {
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName("org.signal.libsignal.net.ServiceIdNotFoundException")
+    }
+}
+
+impl MessageOnlyExceptionJniError
+    for libsignal_net_chat::grpc::backups::RedeemBackupReceiptFailure
+{
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::InvalidOrExpiredReceipt => {
+                ClassName("org.signal.libsignal.net.InvalidReceiptException")
+            }
+            Self::MissingBackupId => ClassName("org.signal.libsignal.net.MissingBackupIdException"),
         }
     }
 }
@@ -1449,7 +1602,7 @@ impl<T: Default> jni::errors::ErrorPolicy<T, jni::errors::Error>
         _captures: &mut Self::Captures<'unowned_env_local, 'native_method>,
         payload: Box<dyn std::any::Any + Send + 'static>,
     ) -> jni::errors::Result<T> {
-        throw_error(env, BridgeLayerError::UnexpectedPanic(payload).into());
+        throw_error(env, BridgeLayerError::unexpected_panic(payload).into());
         Ok(T::default())
     }
 
@@ -1458,7 +1611,7 @@ impl<T: Default> jni::errors::ErrorPolicy<T, jni::errors::Error>
         _cap: &mut Self::Captures<'unowned_env_local, 'native_method>,
         err: jni::errors::Error,
     ) -> jni::errors::Result<T> {
-        throw_error(env, BridgeLayerError::Jni(err).into());
+        throw_error(env, BridgeLayerError::jni(err).into());
         Ok(T::default())
     }
 }
@@ -1551,13 +1704,13 @@ pub fn check_jobject_type(
     class_name: ClassName<'static>,
 ) -> Result<(), BridgeLayerError> {
     if obj.is_null() {
-        return Err(BridgeLayerError::NullPointer(Some(class_name.0)));
+        return Err(BridgeLayerError::null_pointer(Some(class_name.0)));
     }
 
     let class = find_class(env, class_name).check_exceptions(env, class_name.0)?;
 
     if !env.is_instance_of(obj, class).expect_no_exceptions()? {
-        return Err(BridgeLayerError::BadJniParameter(class_name.0));
+        return Err(BridgeLayerError::bad_jni_parameter(class_name.0));
     }
 
     Ok(())
@@ -1833,7 +1986,7 @@ impl<'a> EnvHandle<'a> {
             .with_top_local_frame(|env| {
                 Ok::<_, jni::errors::Error>(with_local_frame(env, capacity, context, body))
             })
-            .unwrap_or_else(|e| Err(BridgeLayerError::Jni(e).into()))
+            .unwrap_or_else(|e| Err(BridgeLayerError::jni(e).into()))
     }
 }
 
@@ -1877,7 +2030,7 @@ impl GlobalAndVM {
             .unwrap_or_else(|e| {
                 Err(WithContext {
                     operation: name,
-                    inner: BridgeLayerError::Jni(e),
+                    inner: BridgeLayerError::jni(e),
                 }
                 .into())
             })
@@ -1949,30 +2102,167 @@ pub fn box_primitive_if_needed<'a>(
     }
 }
 
-/// Like [`ResultTypeInfo::JNI_SIGNATURE`], but catches when that hasn't been filled in.
+/// *Safely* constructs a [`MethodSignature`](jni::signature::MethodSignature) from
+/// [`FieldSignature`](jni::signature::FieldSignature)s.
 ///
-/// This only exists so that we can leave `JNI_SIGNATURE` blank when the type isn't used in a
-/// context where its type signature is needed. If all types have signatures, we can remove this.
-#[inline]
-pub const fn jni_signature_for<T: ResultTypeInfo<'static>>() -> &'static str {
-    let result = T::JNI_SIGNATURE;
-    assert!(!result.is_empty(), "missing JNI_SIGNATURE");
-    result
+/// ```
+/// # use libsignal_bridge_types::jni_method_signature;
+/// assert_eq!(
+///     jni::jni_sig!(() -> void),
+///     jni_method_signature!(() => jni::jni_sig!(void))
+/// );
+///
+/// const OBJECT_SIG: jni::signature::FieldSignature<'static> = jni::jni_sig!(java.lang.Object);
+/// const TEST_SIG: jni::signature::MethodSignature<'static, 'static> =
+///    jni_method_signature!((OBJECT_SIG, OBJECT_SIG, jni::jni_sig!(long)) => jni::jni_sig!(int));
+///
+/// assert_eq!(
+///     jni::jni_sig!((java.lang.Object, java.lang.Object, long) -> int),
+///     TEST_SIG,
+/// );
+/// ```
+#[macro_export]
+macro_rules! jni_method_signature {
+    (($($args:expr),*$(,)?) => $result:expr) => {
+        const {
+            // Do some type-checking up front for better errors.
+            $(let _: &::jni::signature::FieldSignature<'static> = &$args;)*
+            let _: &::jni::signature::FieldSignature<'static> = &$result;
+            let sig_str = ::jni::strings::JNIStr::from_cstr(
+                match ::std::ffi::CStr::from_bytes_with_nul(
+                    ::const_str::concat_bytes!("(", $($args.sig().to_bytes(),)* ")", $result.sig().to_bytes(), "\0")
+                ) {
+                    Ok(s) => s,
+                    Err(_) => panic!("signatures never have embedded NULs"),
+                },
+            ).unwrap();
+            // Use an extra explicit layer of `const` to force this array to be allocated
+            // statically.
+            let args = const { &[$($args.ty()),*] };
+            unsafe {
+                ::jni::signature::MethodSignature::from_raw_parts(sig_str, args, $result.ty())
+            }
+        }
+    };
 }
 
-/// Like [`jni_signature_for`], but expecting its type to be a [`Result`] and the actual signature
-/// to come from the success case.
-#[inline]
-pub const fn jni_signature_for_result<T: ResultLike>() -> &'static str
-where
-    T::Success: CallbackResultTypeInfo<'static>,
+impl MessageOnlyExceptionJniError for libsignal_net_chat::grpc::usernames::UsernameNotSet {
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName("org.signal.libsignal.net.UsernameNotSetException")
+    }
+}
+
+impl MessageOnlyExceptionJniError for libsignal_net_chat::grpc::usernames::ConfirmUsernameError {
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::ReservationNotFound => {
+                ClassName("org.signal.libsignal.net.UsernameReservationNotFoundException")
+            }
+            Self::UsernameNotAvailable => {
+                ClassName("org.signal.libsignal.net.UsernameNotAvailableException")
+            }
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError for libsignal_net_chat::grpc::accounts::GenerateTotpKeyError {
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::TooManyTotpKeys => ClassName("org.signal.libsignal.net.TooManyTotpKeysException"),
+            Self::TooManyMfaKeys => ClassName("org.signal.libsignal.net.TooManyMfaKeysException"),
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError for libsignal_net_chat::grpc::accounts::ConfirmTotpKeyError {
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::OneTimePasswordNotVerified => {
+                ClassName("org.signal.libsignal.net.MfaNotVerifiedException")
+            }
+            Self::TooManyMfaKeys => ClassName("org.signal.libsignal.net.TooManyMfaKeysException"),
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError
+    for libsignal_net_chat::grpc::accounts::StartWebAuthnRegistrationError
 {
-    let result = T::Success::JNI_RESULT_SIGNATURE;
-    assert!(!result.is_empty(), "missing JNI_SIGNATURE");
-    result
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::TooManyMfaKeys => ClassName("org.signal.libsignal.net.TooManyMfaKeysException"),
+        }
+    }
 }
 
-impl JniError for libsignal_net_chat::grpc::usernames::UsernameNotSet {
+impl MessageOnlyExceptionJniError
+    for libsignal_net_chat::grpc::accounts::FinishWebAuthnRegistrationError
+{
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::WebAuthnRegistrationUnsuccessful => {
+                ClassName("org.signal.libsignal.net.WebAuthnRegistrationUnsuccessfulException")
+            }
+            Self::TooManyMfaKeys => ClassName("org.signal.libsignal.net.TooManyMfaKeysException"),
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError for libsignal_net_chat::grpc::accounts::MfaKeyNotFound {
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName("org.signal.libsignal.net.MfaKeyNotFoundException")
+    }
+}
+
+impl MessageOnlyExceptionJniError for libsignal_net_chat::grpc::credentials::PhoneNumberMismatch {
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName("org.signal.libsignal.net.PhoneNumberMismatchException")
+    }
+}
+
+impl MessageOnlyExceptionJniError for libsignal_net_chat::grpc::accounts::MfaVerificationFailed {
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName("org.signal.libsignal.net.MfaNotVerifiedException")
+    }
+}
+
+impl<E: JniError> JniError for crate::support::RequestOrArgumentError<E> {
+    fn to_throwable_impl<'a>(
+        &self,
+        env: &mut jni::Env<'a>,
+    ) -> Result<JObject<'a>, BridgeLayerError> {
+        match self {
+            Self::Request(e) => e.to_throwable_impl(env),
+            Self::Argument(e) => e.to_throwable_impl(env),
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError
+    for libsignal_net_chat::api::profiles::ProfileKeyCredentialRequestError
+{
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::AuthFailed => ClassName("org.signal.libsignal.net.RequestUnauthorizedException"),
+            Self::ProfileNotFound => ClassName("org.signal.libsignal.net.ProfileNotFoundException"),
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError
+    for libsignal_net_chat::grpc::donations::RedeemDonationReceiptFailure
+{
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            Self::InvalidReceipt => ClassName("org.signal.libsignal.net.InvalidReceiptException"),
+            Self::AlreadyRedeemed => {
+                ClassName("org.signal.libsignal.net.ReceiptAlreadyRedeemedException")
+            }
+        }
+    }
+}
+
+impl JniError for libsignal_net_chat::grpc::profiles::InvalidAvatarUploadCredentialPresentation {
     fn to_throwable_impl<'a>(
         &self,
         env: &mut jni::Env<'a>,
@@ -1981,7 +2271,146 @@ impl JniError for libsignal_net_chat::grpc::usernames::UsernameNotSet {
         make_single_message_throwable(
             env,
             message,
-            ClassName("org.signal.libsignal.net.UsernameNotSetException"),
+            ClassName(
+                "org.signal.libsignal.net.InvalidAvatarUploadCredentialPresentationException",
+            ),
         )
+    }
+}
+
+impl JniError for libsignal_net_chat::grpc::profiles::AccountMissingZkCredentialKey {
+    fn to_throwable_impl<'a>(
+        &self,
+        env: &mut jni::Env<'a>,
+    ) -> Result<JObject<'a>, BridgeLayerError> {
+        let message = self.to_string();
+        make_single_message_throwable(
+            env,
+            message,
+            ClassName("org.signal.libsignal.net.AccountMissingZkCredentialKeyException"),
+        )
+    }
+}
+
+impl JniError for SetProfileError {
+    fn to_throwable_impl<'a>(
+        &self,
+        env: &mut jni::Env<'a>,
+    ) -> Result<JObject<'a>, BridgeLayerError> {
+        let message = self.to_string();
+        match self {
+            SetProfileError::InvalidProfile(profile_validation_error) => {
+                let message = new_jstring_from_owned_utf8(env, message)?;
+                let profile_validation_error =
+                    crate::net::chat::remote_derives::ProfileValidationErrorInternal::from(
+                        *profile_validation_error,
+                    );
+                // The derived return nice converter is the identity function, so we don't need to
+                // do any further conversion here.
+                let profile_validation_error = profile_validation_error.convert_into(env)?;
+                new_instance(
+                    env,
+                    ClassName("org.signal.libsignal.net.SetProfileException$InvalidProfile"),
+                    jni_args!((
+                        profile_validation_error => org.signal.libsignal.net.ProfileValidationError,
+                        message => java.lang.String
+                    ) -> void),
+                )
+            }
+            SetProfileError::ExpectedVersionWriteConflict {
+                current_profile_version,
+            } => {
+                let message = new_jstring_from_owned_utf8(env, message)?;
+                let current_profile_version =
+                    if let Some(current_profile_version) = current_profile_version {
+                        let hex_bytes: JByteArray = current_profile_version.convert_into(env)?;
+                        new_instance(
+                            env,
+                            ClassName("org.signal.libsignal.zkgroup.profiles.ProfileKeyVersion"),
+                            jni_args!((hex_bytes => [jbyte]) -> void),
+                        )?
+                    } else {
+                        JObject::null()
+                    };
+                new_instance(
+                    env,
+                    ClassName(
+                        "org.signal.libsignal.net.SetProfileException$ExpectedVersionWriteConflict",
+                    ),
+                    jni_args!((
+                        current_profile_version => org.signal.libsignal.zkgroup.profiles.ProfileKeyVersion,
+                        message => java.lang.String
+                    ) -> void),
+                )
+            }
+            SetProfileError::ExpectedDataWriteConflict => make_single_message_throwable(
+                env,
+                message,
+                ClassName("org.signal.libsignal.net.SetProfileException$ExpectedDataWriteConflict"),
+            ),
+            SetProfileError::PaymentsForbiddenInRegion => make_single_message_throwable(
+                env,
+                message,
+                ClassName("org.signal.libsignal.net.SetProfileException$PaymentsForbiddenInRegion"),
+            ),
+            SetProfileError::IndeterminatePhoneNumberSharingDisallowedOnOutgoingProfiles => {
+                make_single_message_throwable(
+                    env,
+                    message,
+                    ClassName("java.lang.IllegalArgumentException"),
+                )
+            }
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError for AuthGetProfileError {
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            AuthGetProfileError::ProfileNotFound => {
+                ClassName("org.signal.libsignal.net.ProfileNotFoundException")
+            }
+            AuthGetProfileError::ProfileDecodeError { log_safe: _ } => {
+                ClassName("org.signal.libsignal.net.ProfileCantBeDecodedException")
+            }
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError for UnauthGetProfileError {
+    fn exception_class(&self) -> ClassName<'static> {
+        match self {
+            UnauthGetProfileError::ProfileNotFound => {
+                ClassName("org.signal.libsignal.net.ProfileNotFoundException")
+            }
+            UnauthGetProfileError::ProfileDecodeError { log_safe: _ } => {
+                ClassName("org.signal.libsignal.net.ProfileCantBeDecodedException")
+            }
+            UnauthGetProfileError::FailedUnidentifiedAuthorization => {
+                ClassName("org.signal.libsignal.net.RequestUnauthorizedException")
+            }
+        }
+    }
+}
+
+impl MessageOnlyExceptionJniError for libsignal_net_chat::grpc::profiles::GetCapabilitiesError {
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName(match self {
+            libsignal_net_chat::grpc::profiles::GetCapabilitiesError::AccountNotFound => "org.signal.libsignal.net.ServiceIdNotFoundException",
+            libsignal_net_chat::grpc::profiles::GetCapabilitiesError::FailedUnidentifiedAuthorization => "org.signal.libsignal.net.RequestUnauthorizedException",
+        })
+    }
+}
+
+impl MessageOnlyExceptionJniError for CreateStripeBoostError {
+    fn exception_class(&self) -> ClassName<'static> {
+        ClassName(match self {
+            CreateStripeBoostError::InvalidSelection => {
+                "org.signal.libsignal.net.InvalidDonationSelectionException"
+            }
+            CreateStripeBoostError::InvalidDonationPermit => {
+                "org.signal.libsignal.net.InvalidDonationPermitException"
+            }
+        })
     }
 }

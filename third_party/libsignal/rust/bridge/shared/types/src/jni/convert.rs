@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::num::ParseIntError;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -10,33 +12,42 @@ use std::sync::Arc;
 use itertools::Itertools as _;
 use jni::objects::{JByteBuffer, JIntArray, JObjectArray};
 use jni::refs::{Auto, IntoAuto as _, Reference};
-use jni::sys::{JNI_FALSE, JNI_TRUE, jbyte};
-use jni::{jni_sig, jni_sig_str, jni_str};
+use jni::signature::FieldSignature;
+use jni::sys::{JNI_FALSE, JNI_TRUE, jbyte, jfloat};
+use jni::{jni_sig, jni_str};
 use libsignal_account_keys::{AccountEntropyPool, InvalidAccountEntropyPool};
 use libsignal_core::try_scoped;
 use libsignal_net::cdsi::LookupResponseEntry;
 use libsignal_net_chat::api::UploadForm;
-use libsignal_net_chat::api::keys::DeviceSpecifier;
+use libsignal_net_chat::grpc::keys::{DeviceSpecifier, PreKeysResponse};
 use libsignal_net_chat::stream_util::BulkPolledStreamTerminationReason;
 use paste::paste;
 use ref_cast::RefCast as _;
+use zkgroup::PROFILE_KEY_VERSION_ENCODED_LEN;
+use zkgroup::avatars::AvatarUploadCredential;
 use zkgroup::groups::GroupSendFullToken;
+use zkgroup::profiles::ProfileKeyVersion;
 
 use super::*;
 use crate::crypto::RandomNumberGenerator;
 use crate::io::{InputStream, SyncInputStream};
 use crate::message_backup::MessageBackupValidationOutcome;
+use crate::net::chat::remote_derives::BridgeWebAuthnAuthenticationParameters;
 use crate::net::chat::{
-    ChatListener, JniChatListener, JniProvisioningListener, PreKeysResponse, ProvisioningListener,
+    ChatListener, JavaBridgeChatListener, JavaBridgeProvisioningListener, JniChatListener,
+    JniProvisioningListener, ProvisioningListener, ReceiptLevelHashMap,
 };
 use crate::net::registration::{ConnectChatBridge, RegistrationPushToken};
+use crate::protocol::StrictPreKeyId;
 use crate::protocol::storage::{
-    JniBridgeIdentityKeyStore, JniBridgeKyberPreKeyStore, JniBridgePreKeyStore,
-    JniBridgeSenderKeyStore, JniBridgeSessionStore, JniBridgeSignedPreKeyStore,
+    JavaIdentityKeyStore, JavaKyberPreKeyStore, JavaPreKeyStore, JavaSenderKeyStore,
+    JavaSessionStore, JavaSignedPreKeyStore, JniBridgeIdentityKeyStore, JniBridgeKyberPreKeyStore,
+    JniBridgePreKeyStore, JniBridgeSenderKeyStore, JniBridgeSessionStore,
+    JniBridgeSignedPreKeyStore,
 };
 use crate::support::{
-    Array, AsType, BridgeHandleRef, BridgeVec, BridgedCallbacks, FixedLengthBincodeSerializable,
-    Serialized, extend_lifetime,
+    Array, AsType, BridgeHandleRef, BridgeVec, BridgedCallbacks, DisplayIntLabel,
+    FixedLengthBincodeSerializable, Serialized, U31, U53, U63, extend_lifetime,
 };
 
 #[cfg(feature = "metadata")]
@@ -141,6 +152,7 @@ kt_spelling! {
     jbyte => "Byte",
     jint => "Int",
     jlong => "Long",
+    jfloat => "Float",
     jdouble => "Double",
     // TODO: This should be Any
     JObject<'_> => "Object",
@@ -305,16 +317,34 @@ where
 /// `CallbackResultTypeInfo` instead.
 pub trait CallbackResultTypeInfo<'a>: Sized {
     type ResultType;
-    const JNI_RESULT_SIGNATURE: &'static str;
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>>;
     fn convert_from_callback(
         env: &mut jni::Env<'a>,
         foreign: Self::ResultType,
     ) -> Result<Self, BridgeLayerError>;
 }
+impl<'a, T: CallbackResultTypeInfo<'a>> CallbackResultTypeDeclInfo<'a> for T {
+    type ResultType = T::ResultType;
+}
+impl<'a, T, E> CallbackResultTypeDeclInfo<'a> for Result<T, E>
+where
+    T: CallbackResultTypeInfo<'a>,
+    E: Into<crate::jni::SignalJniError>,
+{
+    type ResultType = T::ResultType;
+}
+
+/// A helper to abstract over [`CallbackResultTypeInfo`] implementers and also top-level `Result`s.
+///
+/// Used by the `bridge_fn` macro. Not intended to be used directly in most cases.
+pub trait CallbackResultTypeDeclInfo<'a>: Sized {
+    type ResultType;
+}
 
 impl<'a, T: SimpleArgTypeInfo<'a> + ResultTypeInfo<'a>> CallbackResultTypeInfo<'a> for T {
     type ResultType = <T as SimpleArgTypeInfo<'a>>::ArgType;
-    const JNI_RESULT_SIGNATURE: &'static str = <T as ResultTypeInfo<'a>>::JNI_SIGNATURE;
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>> =
+        <T as ResultTypeInfo<'a>>::JNI_SIGNATURE;
 
     fn convert_from_callback(
         env: &mut jni::Env<'a>,
@@ -343,24 +373,38 @@ impl<'a, T: SimpleArgTypeInfo<'a> + ResultTypeInfo<'a>> CallbackResultTypeInfo<'
 /// #     Ok(())
 /// # }
 /// ```
-///
-/// Implementers should also see the `jni_result_type` macro in `convert.rs`.
 pub trait ResultTypeInfo<'a>: Sized {
     /// The JNI form of the result (e.g. `jint`).
     type ResultType: Into<JValueOwned<'a>> + HasKtSpelling;
 
     /// The JNI signature of the result type.
     ///
-    /// Use [`jni_sig_str`] to fill this in properly. In particular, for class types this should
-    /// be a *specific* class, not just "Object".
+    /// Use [`jni_sig`] to fill this in properly. In particular, for class types this should be a
+    /// *specific* class, not just "Object".
     ///
-    /// Defaulted to empty because most types aren't used in a context where the signature is
-    /// needed. To be sure a type is providing a signature, use [`jni_signature_for`] instead of
-    /// referencing this constant directly.
-    const JNI_SIGNATURE: &'static str = "";
+    /// Defaulted to `None` because most types aren't used in a context where the signature is
+    /// needed.
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = None;
 
     /// Converts the data in `self` to the JNI type, similar to `try_into()`.
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError>;
+}
+
+/// A helper to abstract over [`ResultTypeInfo`] implementers and also top-level `Result`s.
+///
+/// Used by the `bridge_fn` macro. Not intended to be used directly in most cases.
+pub trait ResultTypeDeclInfo<'a>: Sized {
+    type ResultType;
+}
+impl<'a, T: ResultTypeInfo<'a>> ResultTypeDeclInfo<'a> for T {
+    type ResultType = T::ResultType;
+}
+impl<'a, T, E> ResultTypeDeclInfo<'a> for Result<T, E>
+where
+    T: ResultTypeInfo<'a>,
+    E: Into<crate::jni::SignalJniError>,
+{
+    type ResultType = T::ResultType;
 }
 
 /// Supports values `0..=Integer.MAX_VALUE`.
@@ -371,13 +415,14 @@ impl SimpleArgTypeInfo<'_> for u32 {
     type ArgType = jint;
     fn convert_from(_env: &mut jni::Env, foreign: &jint) -> Result<Self, BridgeLayerError> {
         if *foreign < 0 {
-            return Err(BridgeLayerError::IntegerOverflow(format!(
+            return Err(BridgeLayerError::integer_overflow(format!(
                 "{foreign} to u32"
             )));
         }
         Ok(*foreign as u32)
     }
 }
+nice_identity_arg_converter!(u32, "Int");
 
 /// Supports values `0..=Integer.MAX_VALUE`. Negative values are considered `None`.
 ///
@@ -416,7 +461,7 @@ impl SimpleArgTypeInfo<'_> for crate::protocol::Timestamp {
     type ArgType = jlong;
     fn convert_from(_env: &mut jni::Env, foreign: &jlong) -> Result<Self, BridgeLayerError> {
         if *foreign < 0 {
-            return Err(BridgeLayerError::IntegerOverflow(format!(
+            return Err(BridgeLayerError::integer_overflow(format!(
                 "{foreign} to Timestamp (u64)"
             )));
         }
@@ -467,7 +512,7 @@ impl SimpleArgTypeInfo<'_> for crate::zkgroup::Timestamp {
     type ArgType = jlong;
     fn convert_from(_env: &mut jni::Env, foreign: &jlong) -> Result<Self, BridgeLayerError> {
         if *foreign < 0 {
-            return Err(BridgeLayerError::IntegerOverflow(format!(
+            return Err(BridgeLayerError::integer_overflow(format!(
                 "{foreign} to Timestamp (u64)"
             )));
         }
@@ -491,8 +536,19 @@ impl SimpleArgTypeInfo<'_> for DeviceSpecifier {
                 .and_then(|id| DeviceId::new(id).ok())
                 .map(DeviceSpecifier::Specific)
                 .ok_or_else(|| {
-                    BridgeLayerError::IntegerOverflow("Illegal DeviceSpecifier value".to_string())
+                    BridgeLayerError::integer_overflow("Illegal DeviceSpecifier value".to_string())
                 })
+        }
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceArgConverter for DeviceSpecifier {
+    fn register_kt_arg_converter(_ctx: &mut KtMetadataContext) -> KtArgConverter {
+        KtArgConverter {
+            nice_type: "org.signal.libsignal.net.DeviceSpecifier".to_owned(),
+            ffi_type: "Int".to_owned(),
+            ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+            converter_function: "(org.signal.libsignal.net.DeviceSpecifier::toNative)".to_owned(),
         }
     }
 }
@@ -505,7 +561,7 @@ impl<'a> SimpleArgTypeInfo<'a> for DeviceId {
     ) -> Result<Self, BridgeLayerError> {
         let foreign = <u8 as SimpleArgTypeInfo<'a>>::convert_from(env, foreign)?;
         DeviceId::new(foreign)
-            .map_err(|_| BridgeLayerError::BadArgument("Invalid DeviceId".to_string()))
+            .map_err(|_| BridgeLayerError::bad_argument("Invalid DeviceId".to_string()))
     }
 }
 nice_identity_arg_converter!(DeviceId, "org.signal.libsignal.protocol.DeviceId");
@@ -515,7 +571,7 @@ impl SimpleArgTypeInfo<'_> for u8 {
     type ArgType = jint;
     fn convert_from(_env: &mut jni::Env, foreign: &jint) -> Result<Self, BridgeLayerError> {
         u8::try_from(*foreign)
-            .map_err(|_| BridgeLayerError::IntegerOverflow(format!("{foreign} to u8")))
+            .map_err(|_| BridgeLayerError::integer_overflow(format!("{foreign} to u8")))
     }
 }
 nice_identity_arg_converter!(u8, "Int");
@@ -525,7 +581,7 @@ impl SimpleArgTypeInfo<'_> for u16 {
     type ArgType = jint;
     fn convert_from(_env: &mut jni::Env, foreign: &jint) -> Result<Self, BridgeLayerError> {
         u16::try_from(*foreign)
-            .map_err(|_| BridgeLayerError::IntegerOverflow(format!("{foreign} to u16")))
+            .map_err(|_| BridgeLayerError::integer_overflow(format!("{foreign} to u16")))
     }
 }
 nice_identity_arg_converter!(u16, "Int");
@@ -534,7 +590,7 @@ impl<'a> SimpleArgTypeInfo<'a> for String {
     type ArgType = JString<'a>;
     fn convert_from(env: &mut jni::Env, foreign: &JString<'a>) -> Result<Self, BridgeLayerError> {
         if foreign.is_null() {
-            return Err(BridgeLayerError::NullPointer(Some("java.lang.String")));
+            return Err(BridgeLayerError::null_pointer(Some("java.lang.String")));
         }
         foreign
             .try_to_string(env)
@@ -556,6 +612,7 @@ impl<'a> SimpleArgTypeInfo<'a> for Option<String> {
         }
     }
 }
+nice_identity_arg_converter!(Option<String>, "String?");
 
 impl<'a> SimpleArgTypeInfo<'a> for uuid::Uuid {
     type ArgType = JavaUUID<'a>;
@@ -584,7 +641,7 @@ impl<'a> SimpleArgTypeInfo<'a> for libsignal_core::E164 {
     ) -> Result<Self, BridgeLayerError> {
         let e164 = String::convert_from(env, foreign)?;
         let e164 = e164.parse().map_err(|_: ParseIntError| {
-            BridgeLayerError::BadArgument(format!("'{e164}' is not an e164"))
+            BridgeLayerError::bad_argument(format!("'{e164}' is not an e164"))
         })?;
         Ok(e164)
     }
@@ -612,8 +669,32 @@ impl<'a> SimpleArgTypeInfo<'a> for AccountEntropyPool {
     ) -> Result<Self, BridgeLayerError> {
         let pool = String::convert_from(env, foreign)?;
         pool.parse().map_err(|e: InvalidAccountEntropyPool| {
-            BridgeLayerError::BadArgument(format!("bad account entropy pool: {e}"))
+            BridgeLayerError::bad_argument(format!("bad account entropy pool: {e}"))
         })
+    }
+}
+
+impl<'a, T> SimpleArgTypeInfo<'a> for StrictPreKeyId<T>
+where
+    T: From<u32>,
+{
+    type ArgType = jint;
+
+    fn convert_from(
+        _env: &mut jni::Env<'a>,
+        foreign: &Self::ArgType,
+    ) -> Result<Self, BridgeLayerError> {
+        StrictPreKeyId::try_from(*foreign as u32)
+            .map_err(|e| BridgeLayerError::bad_argument(e.to_string()))
+    }
+}
+#[cfg(feature = "metadata")]
+impl<T> NiceArgConverter for StrictPreKeyId<T>
+where
+    T: From<u32>,
+{
+    fn register_kt_arg_converter(ctx: &mut KtMetadataContext) -> KtArgConverter {
+        i32::register_kt_arg_converter(ctx)
     }
 }
 
@@ -652,7 +733,7 @@ impl<'a> SimpleArgTypeInfo<'a>
             let bytes = <&[u8]>::load_from(&mut elements_guard);
             let token =
                 zkgroup::deserialize(bytes).map_err(|_: ZkGroupDeserializationFailure| {
-                    BridgeLayerError::BadArgument("bad GroupSendFullToken".into())
+                    BridgeLayerError::bad_argument("bad GroupSendFullToken".into())
                 })?;
             Ok(Self::Group(token))
         }
@@ -660,7 +741,7 @@ impl<'a> SimpleArgTypeInfo<'a>
 }
 
 macro_rules! zkgroup_serialize_type {
-    ($ty:ty, $cls:expr) => {
+    ($ty:ty, $deser:expr, $cls:expr) => {
         impl<'a> SimpleArgTypeInfo<'a> for $ty {
             type ArgType = JByteArray<'a>;
             fn convert_from(
@@ -669,10 +750,9 @@ macro_rules! zkgroup_serialize_type {
             ) -> Result<Self, BridgeLayerError> {
                 let mut elements_guard = <&[u8]>::borrow(env, foreign)?;
                 let bytes = <&[u8]>::load_from(&mut elements_guard);
-                let token =
-                    zkgroup::deserialize(bytes).map_err(|_: ZkGroupDeserializationFailure| {
-                        BridgeLayerError::BadArgument(concat!("bad ", stringify!($ty)).into())
-                    })?;
+                let token = ($deser)(bytes).map_err(|_: ZkGroupDeserializationFailure| {
+                    BridgeLayerError::bad_argument(concat!("bad ", stringify!($ty)).into())
+                })?;
                 Ok(token)
             }
         }
@@ -688,6 +768,30 @@ macro_rules! zkgroup_serialize_type {
                 }
             }
         }
+
+        impl<'a> ResultTypeInfo<'a> for $ty {
+            type ResultType = JByteArray<'a>;
+            fn convert_into(
+                self,
+                env: &mut jni::Env<'a>,
+            ) -> Result<Self::ResultType, BridgeLayerError> {
+                zkgroup::serialize(&self).convert_into(env)
+            }
+        }
+
+        #[cfg(feature = "metadata")]
+        impl NiceResultConverter for $ty {
+            fn register_kt_result_converter(_ctx: &mut KtMetadataContext) -> KtReturnConverter {
+                KtReturnConverter {
+                    nice_type: $cls.to_string(),
+                    ffi_type: "ByteArray".to_string(),
+                    converter_function: format!("({{ x: ByteArray -> {}(x) }})", $cls),
+                }
+            }
+        }
+    };
+    ($ty:ty, $cls:expr) => {
+        zkgroup_serialize_type!($ty, zkgroup::deserialize, $cls);
     };
 }
 zkgroup_serialize_type!(
@@ -700,8 +804,113 @@ zkgroup_serialize_type!(
 );
 zkgroup_serialize_type!(
     zkgroup::generic_server_params::GenericServerPublicParams,
+    TryFrom::try_from,
     "org.signal.libsignal.zkgroup.GenericServerPublicParams"
 );
+zkgroup_serialize_type!(
+    zkgroup::receipts::ReceiptCredential,
+    "org.signal.libsignal.zkgroup.receipts.ReceiptCredential"
+);
+zkgroup_serialize_type!(
+    zkgroup::receipts::ReceiptCredentialRequestContext,
+    "org.signal.libsignal.zkgroup.receipts.ReceiptCredentialRequestContext"
+);
+zkgroup_serialize_type!(
+    zkgroup::receipts::ReceiptCredentialPresentation,
+    "org.signal.libsignal.zkgroup.receipts.ReceiptCredentialPresentation"
+);
+zkgroup_serialize_type!(
+    zkgroup::donations::DonationPermitRequestContext,
+    "org.signal.libsignal.zkgroup.donation.DonationPermitRequestContext"
+);
+zkgroup_serialize_type!(
+    zkgroup::donations::DonationPermit,
+    "org.signal.libsignal.zkgroup.donation.DonationPermit"
+);
+zkgroup_serialize_type!(
+    zkgroup::zk_credential_key::ZkCredentialPublicKey,
+    "org.signal.libsignal.zkgroup.ZkCredentialPublicKey"
+);
+zkgroup_serialize_type!(
+    zkgroup::zk_credential_key::ZkCredentialKeyPair,
+    "org.signal.libsignal.zkgroup.ZkCredentialKeyPair"
+);
+zkgroup_serialize_type!(
+    zkgroup::avatars::AvatarUploadCredentialPresentation,
+    "org.signal.libsignal.zkgroup.avatars.AvatarUploadCredentialPresentation"
+);
+zkgroup_serialize_type!(
+    zkgroup::profiles::ProfileKey,
+    "org.signal.libsignal.zkgroup.profiles.ProfileKey"
+);
+zkgroup_serialize_type!(
+    zkgroup::avatars::AvatarUploadCredential,
+    "org.signal.libsignal.zkgroup.avatars.AvatarUploadCredential"
+);
+
+impl<'a> SimpleArgTypeInfo<'a> for ProfileKeyVersion {
+    type ArgType = JByteArray<'a>;
+
+    fn convert_from(
+        env: &mut jni::Env<'a>,
+        foreign: &Self::ArgType,
+    ) -> Result<Self, BridgeLayerError> {
+        let len = foreign
+            .len(env)
+            .check_exceptions(env, "ProfileKeyVersion::SimpleArgTypeInfo, get length")?;
+        if len != PROFILE_KEY_VERSION_ENCODED_LEN {
+            return Err(BridgeLayerError::bad_argument(
+                "ProfileKeyVersion has wrong byte count".into(),
+            ));
+        }
+        let mut hex_buf = [0_u8; PROFILE_KEY_VERSION_ENCODED_LEN];
+        let hex_buf_i8: &mut [i8; PROFILE_KEY_VERSION_ENCODED_LEN] =
+            zerocopy::transmute_mut!(&mut hex_buf);
+        foreign
+            .get_region(env, 0, hex_buf_i8.as_mut_slice())
+            .check_exceptions(env, "ProfileKeyVersion::SimpleArgTypeInfo, get bytes")?;
+        ProfileKeyVersion::from_hex_bytes(&hex_buf).map_err(|_| {
+            BridgeLayerError::bad_argument("ProfileKeyVersion bytes aren't hex-encoded".into())
+        })
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceArgConverter for ProfileKeyVersion {
+    fn register_kt_arg_converter(_ctx: &mut KtMetadataContext) -> KtArgConverter {
+        KtArgConverter {
+            nice_type: "org.signal.libsignal.zkgroup.profiles.ProfileKeyVersion".into(),
+            ffi_type: "ByteArray".into(),
+            ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+            converter_function:
+                "(org.signal.libsignal.zkgroup.profiles.ProfileKeyVersion::getContents)".into(),
+        }
+    }
+}
+impl<'a> ResultTypeInfo<'a> for ProfileKeyVersion {
+    type ResultType = JByteArray<'a>;
+
+    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        let hex_buf = self.hex_bytes();
+        JByteArray::new(env, PROFILE_KEY_VERSION_ENCODED_LEN)
+            .and_then(|buf| {
+                let hex_buf_i8: &[i8; PROFILE_KEY_VERSION_ENCODED_LEN] =
+                    zerocopy::transmute_ref!(&hex_buf);
+                buf.set_region(env, 0, hex_buf_i8.as_slice())?;
+                Ok(buf)
+            })
+            .check_exceptions(env, "ProfileKeyVersion::convert_into()")
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for ProfileKeyVersion {
+    fn register_kt_result_converter(_ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        KtReturnConverter {
+            nice_type: "org.signal.libsignal.zkgroup.profiles.ProfileKeyVersion".into(),
+            ffi_type: "ByteArray".into(),
+            converter_function: "({ profileKeyHex: ByteArray -> org.signal.libsignal.zkgroup.profiles.ProfileKeyVersion(profileKeyHex) })".into(),
+        }
+    }
+}
 
 impl<'a> SimpleArgTypeInfo<'a> for Box<[u8]> {
     type ArgType = JByteArray<'a>;
@@ -735,6 +944,44 @@ impl<'a> SimpleArgTypeInfo<'a> for Box<[u32]> {
             .get_region(env, 0, zerocopy::transmute_mut!(&mut vec[..]))
             .check_exceptions(env, "Box<[u32]>::convert_from")?;
         Ok(vec.into_boxed_slice())
+    }
+}
+
+impl<'a, T> SimpleArgTypeInfo<'a> for Vec<StrictPreKeyId<T>>
+where
+    T: From<u32>,
+{
+    type ArgType = JIntArray<'a>;
+
+    fn convert_from(
+        env: &mut jni::Env<'a>,
+        foreign: &Self::ArgType,
+    ) -> Result<Self, BridgeLayerError> {
+        let len = foreign
+            .len(env)
+            .check_exceptions(env, "Vec<StrictPreKeyId>::convert_from")?;
+        let mut vec = vec![0u32; len];
+        foreign
+            .get_region(env, 0, zerocopy::transmute_mut!(&mut vec[..]))
+            .check_exceptions(env, "Vec<[StrictPreKeyId]>::convert_from")?;
+        vec.into_iter()
+            .map(StrictPreKeyId::try_from)
+            .try_collect()
+            .map_err(|e| BridgeLayerError::bad_argument(e.to_string()))
+    }
+}
+#[cfg(feature = "metadata")]
+impl<T> NiceArgConverter for Vec<StrictPreKeyId<T>>
+where
+    T: From<u32>,
+{
+    fn register_kt_arg_converter(_ctx: &mut KtMetadataContext) -> KtArgConverter {
+        KtArgConverter {
+            nice_type: "IntArray".into(),
+            ffi_type: "IntArray".into(),
+            ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+            converter_function: "identity".to_string(),
+        }
     }
 }
 
@@ -775,10 +1022,10 @@ impl<'storage, 'param: 'storage, 'context: 'param> ArgTypeInfo<'storage, 'param,
         let elements = unsafe { foreign.get_elements(env, ReleaseMode::NoCopyBack) }
             .check_exceptions(env, "<&[u8; LEN]>::borrow")?;
         if elements.len() != BACKUP_KEY_LEN {
-            return Err(BridgeLayerError::IncorrectArrayLength {
-                expected: BACKUP_KEY_LEN,
-                actual: elements.len(),
-            });
+            return Err(BridgeLayerError::incorrect_array_length(
+                BACKUP_KEY_LEN,
+                elements.len(),
+            ));
         }
         Ok(libsignal_account_keys::BackupKey(
             zerocopy::IntoBytes::as_bytes(&*elements)
@@ -801,7 +1048,7 @@ impl<'a> SimpleArgTypeInfo<'a> for libsignal_net::chat::LanguageList {
     ) -> Result<Self, BridgeLayerError> {
         let entries = Box::<[String]>::convert_from(env, foreign)?;
         libsignal_net::chat::LanguageList::parse(&entries)
-            .map_err(|_| BridgeLayerError::BadArgument("invalid language in list".to_owned()))
+            .map_err(|_| BridgeLayerError::bad_argument("invalid language in list".to_owned()))
     }
 }
 
@@ -912,13 +1159,16 @@ impl<'storage, 'param: 'storage, 'context: 'param> ArgTypeInfo<'storage, 'param,
 /// having to "release" it afterwards; as long as the object is live, the storage is valid. By
 /// contrast, `byte[][]` can't have all of its elements borrowed at once, because the `jni` crate is
 /// strict about the lifetimes for that.
-impl<'a> SimpleArgTypeInfo<'a> for Vec<&'a [u8]> {
-    type ArgType = JavaByteBufferArray<'a>;
+impl<'storage, 'param: 'storage, 'context: 'param> ArgTypeInfo<'storage, 'param, 'context>
+    for &'storage [&'storage [u8]]
+{
+    type StoredType = Vec<&'storage [u8]>;
+    type ArgType = JavaByteBufferArray<'context>;
 
-    fn convert_from(
-        env: &mut jni::Env<'a>,
+    fn borrow(
+        env: &mut jni::Env<'context>,
         JavaByteBufferArray(foreign): &Self::ArgType,
-    ) -> Result<Self, BridgeLayerError> {
+    ) -> Result<Self::StoredType, BridgeLayerError> {
         #[derive(derive_more::From)]
         enum JniErrorOrNull {
             Jni(#[from] jni::errors::Error),
@@ -945,10 +1195,14 @@ impl<'a> SimpleArgTypeInfo<'a> for Vec<&'a [u8]> {
         })
         .or_else(|e| match e {
             JniErrorOrNull::Jni(jni_error) => {
-                Err(jni_error).check_exceptions(env, "Vec<&[u8]>::convert_from")
+                Err(jni_error).check_exceptions(env, "<&[&[u8]]>::convert_from")
             }
-            JniErrorOrNull::Null(message) => Err(BridgeLayerError::NullPointer(Some(message))),
+            JniErrorOrNull::Null(message) => Err(BridgeLayerError::null_pointer(Some(message))),
         })
+    }
+
+    fn load_from(stored: &'storage mut Self::StoredType) -> Self {
+        stored
     }
 }
 
@@ -976,8 +1230,8 @@ impl<'a> SimpleArgTypeInfo<'a> for Vec<Vec<u8>> {
 impl<'storage, 'param: 'storage, 'context: 'param, T: ArgTypeInfo<'storage, 'param, 'context>>
     ArgTypeInfo<'storage, 'param, 'context> for BridgeVec<T>
 where
-    // TODO: support primitives later
-    T::ArgType: Reference<Kind<'param> = T::ArgType> + Into<JObject<'param>>,
+    // TODO: support primitives later, which would have completely different array semantics.
+    T::ArgType: ConvertibleFromJValue<'context> + Into<JObject<'param>>,
 {
     type ArgType = JavaArrayStar<'context>;
     type StoredType = Vec<T::StoredType>;
@@ -998,7 +1252,7 @@ where
             let elem = Auto::<T::ArgType>::new(
                 foreign
                     .get_element(env, i)
-                    .and_then(|obj| env.cast_local::<T::ArgType>(obj))
+                    .and_then(|obj| T::ArgType::try_convert(env, obj.into()))
                     .check_exceptions(env, "BridgeVec::borrow")?,
             );
             stored.push(T::borrow(env, elem.deref())?);
@@ -1021,6 +1275,54 @@ impl<T: NiceArgConverter> NiceArgConverter for BridgeVec<T> {
             converter_function: format!(
                 "mapBridgeVecArg<{}, {}>({{ {}(it) }})",
                 t.ffi_type, t.nice_type, t.converter_function
+            ),
+        }
+    }
+}
+
+/// An IdentityKey is small enough to Copy if used as an argument.
+impl<'a> SimpleArgTypeInfo<'a> for IdentityKey {
+    type ArgType = <BridgeHandleRef<'a, PublicKey> as ArgTypeInfo<'a, 'a, 'a>>::ArgType;
+
+    fn convert_from(
+        env: &mut jni::Env<'a>,
+        foreign: &Self::ArgType,
+    ) -> Result<Self, BridgeLayerError> {
+        let mut borrowed = BridgeHandleRef::<PublicKey>::borrow(env, foreign)?;
+        let copied = **BridgeHandleRef::load_from(&mut borrowed);
+        Ok(IdentityKey::new(copied))
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceArgConverter for IdentityKey {
+    fn register_kt_arg_converter(_ctx: &mut KtMetadataContext) -> KtArgConverter {
+        KtArgConverter {
+            nice_type: "org.signal.libsignal.protocol.IdentityKey".to_owned(),
+            ffi_type: "org.signal.libsignal.protocol.ecc.ECPublicKey".to_owned(),
+            ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+            converter_function: "(org.signal.libsignal.protocol.IdentityKey::getPublicKey)"
+                .to_owned(),
+        }
+    }
+}
+
+impl<'a> ResultTypeInfo<'a> for IdentityKey {
+    type ResultType = <PublicKey as ResultTypeInfo<'a>>::ResultType;
+
+    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        self.into_public_key().convert_into(env)
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for IdentityKey {
+    fn register_kt_result_converter(ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        let public_key = <PublicKey as NiceResultConverter>::register_kt_result_converter(ctx);
+        KtReturnConverter {
+            nice_type: "org.signal.libsignal.protocol.IdentityKey".into(),
+            ffi_type: public_key.ffi_type.clone(),
+            converter_function: format!(
+                "({{ handle: {} -> org.signal.libsignal.protocol.IdentityKey({}(handle)) }})",
+                public_key.ffi_type, public_key.converter_function
             ),
         }
     }
@@ -1115,22 +1417,22 @@ bridge_trait!(
 
 impl<'a> CallbackResultTypeInfo<'a> for PublicKey {
     type ResultType = JObject<'a>;
-    const JNI_RESULT_SIGNATURE: &'static str =
-        jni_sig_str!(org.signal.libsignal.internal.NativeHandleGuard::Owner);
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>> =
+        Some(jni_sig!(org.signal.libsignal.internal.NativeHandleGuard::Owner));
 
     fn convert_from_callback(
         env: &mut jni::Env<'a>,
         foreign: Self::ResultType,
     ) -> Result<Self, BridgeLayerError> {
         <Option<PublicKey>>::convert_from_callback(env, Nullable(foreign))?
-            .ok_or(BridgeLayerError::NullPointer(Some("PublicKey")))
+            .ok_or(BridgeLayerError::null_pointer(Some("PublicKey")))
     }
 }
 
 impl<'a> CallbackResultTypeInfo<'a> for Option<PublicKey> {
     type ResultType = Nullable<JObject<'a>>;
-    const JNI_RESULT_SIGNATURE: &'static str =
-        jni_sig_str!(org.signal.libsignal.internal.NativeHandleGuard::Owner);
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>> =
+        Some(jni_sig!(org.signal.libsignal.internal.NativeHandleGuard::Owner));
 
     fn convert_from_callback(
         env: &mut jni::Env<'a>,
@@ -1153,15 +1455,15 @@ impl<'a> CallbackResultTypeInfo<'a> for Option<PublicKey> {
 
 impl<'a> CallbackResultTypeInfo<'a> for PrivateKey {
     type ResultType = JObject<'a>;
-    const JNI_RESULT_SIGNATURE: &'static str =
-        jni_sig_str!(org.signal.libsignal.internal.NativeHandleGuard::Owner);
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>> =
+        Some(jni_sig!(org.signal.libsignal.internal.NativeHandleGuard::Owner));
 
     fn convert_from_callback(
         env: &mut jni::Env<'a>,
         foreign: Self::ResultType,
     ) -> Result<Self, BridgeLayerError> {
         if foreign.is_null() {
-            Err(BridgeLayerError::NullPointer(Some("PrivateKey")))
+            Err(BridgeLayerError::null_pointer(Some("PrivateKey")))
         } else {
             let handle: jlong = call_method_checked(
                 env,
@@ -1177,8 +1479,8 @@ impl<'a> CallbackResultTypeInfo<'a> for PrivateKey {
 
 impl<'a> CallbackResultTypeInfo<'a> for Option<PreKeyRecord> {
     type ResultType = Nullable<JObject<'a>>;
-    const JNI_RESULT_SIGNATURE: &'static str =
-        jni_sig_str!(org.signal.libsignal.internal.NativeHandleGuard::Owner);
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>> =
+        Some(jni_sig!(org.signal.libsignal.internal.NativeHandleGuard::Owner));
 
     fn convert_from_callback(
         env: &mut jni::Env<'a>,
@@ -1202,8 +1504,8 @@ impl<'a> CallbackResultTypeInfo<'a> for Option<PreKeyRecord> {
 
 impl<'a> CallbackResultTypeInfo<'a> for Option<SignedPreKeyRecord> {
     type ResultType = Nullable<JObject<'a>>;
-    const JNI_RESULT_SIGNATURE: &'static str =
-        jni_sig_str!(org.signal.libsignal.internal.NativeHandleGuard::Owner);
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>> =
+        Some(jni_sig!(org.signal.libsignal.internal.NativeHandleGuard::Owner));
 
     fn convert_from_callback(
         env: &mut jni::Env<'a>,
@@ -1227,8 +1529,8 @@ impl<'a> CallbackResultTypeInfo<'a> for Option<SignedPreKeyRecord> {
 
 impl<'a> CallbackResultTypeInfo<'a> for Option<KyberPreKeyRecord> {
     type ResultType = Nullable<JObject<'a>>;
-    const JNI_RESULT_SIGNATURE: &'static str =
-        jni_sig_str!(org.signal.libsignal.internal.NativeHandleGuard::Owner);
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>> =
+        Some(jni_sig!(org.signal.libsignal.internal.NativeHandleGuard::Owner));
 
     fn convert_from_callback(
         env: &mut jni::Env<'a>,
@@ -1252,8 +1554,8 @@ impl<'a> CallbackResultTypeInfo<'a> for Option<KyberPreKeyRecord> {
 
 impl<'a> CallbackResultTypeInfo<'a> for Option<SessionRecord> {
     type ResultType = Nullable<JObject<'a>>;
-    const JNI_RESULT_SIGNATURE: &'static str =
-        jni_sig_str!(org.signal.libsignal.internal.NativeHandleGuard::Owner);
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>> =
+        Some(jni_sig!(org.signal.libsignal.internal.NativeHandleGuard::Owner));
 
     fn convert_from_callback(
         env: &mut jni::Env<'a>,
@@ -1276,8 +1578,8 @@ impl<'a> CallbackResultTypeInfo<'a> for Option<SessionRecord> {
 }
 impl<'a> CallbackResultTypeInfo<'a> for Option<SenderKeyRecord> {
     type ResultType = Nullable<JObject<'a>>;
-    const JNI_RESULT_SIGNATURE: &'static str =
-        jni_sig_str!(org.signal.libsignal.internal.NativeHandleGuard::Owner);
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>> =
+        Some(jni_sig!(org.signal.libsignal.internal.NativeHandleGuard::Owner));
 
     fn convert_from_callback(
         env: &mut jni::Env<'a>,
@@ -1329,7 +1631,7 @@ impl<'storage, 'param: 'storage, 'context: 'param> ArgTypeInfo<'storage, 'param,
         store: &Self::ArgType,
     ) -> Result<Self::StoredType, BridgeLayerError> {
         if store.0.is_null() {
-            return Err(BridgeLayerError::NullPointer(Some("BridgeChatListener")));
+            return Err(BridgeLayerError::null_pointer(Some("BridgeChatListener")));
         }
         Ok(Some(JniChatListener::new(env, store)?))
     }
@@ -1348,7 +1650,7 @@ impl<'storage, 'param: 'storage, 'context: 'param> ArgTypeInfo<'storage, 'param,
         store: &Self::ArgType,
     ) -> Result<Self::StoredType, BridgeLayerError> {
         if store.0.is_null() {
-            return Err(BridgeLayerError::NullPointer(Some(
+            return Err(BridgeLayerError::null_pointer(Some(
                 "BridgeProvisioningListener",
             )));
         }
@@ -1383,7 +1685,7 @@ impl<'a> SimpleArgTypeInfo<'a> for CiphertextMessageRef<'a> {
         JavaCiphertextMessage(foreign): &Self::ArgType,
     ) -> Result<Self, BridgeLayerError> {
         if foreign.is_null() {
-            return Err(BridgeLayerError::NullPointer(Some("CipherTextMessageRef")));
+            return Err(BridgeLayerError::null_pointer(Some("CipherTextMessageRef")));
         }
 
         None.or_else(|| {
@@ -1422,7 +1724,7 @@ impl<'a> SimpleArgTypeInfo<'a> for CiphertextMessageRef<'a> {
             )
             .transpose()
         })
-        .unwrap_or(Err(BridgeLayerError::BadArgument(
+        .unwrap_or(Err(BridgeLayerError::bad_argument(
             "unknown CiphertextMessage subclass".to_string(),
         )))
     }
@@ -1451,7 +1753,7 @@ impl<'a> ResultTypeInfo<'a> for crate::cds2::Cds2Metrics {
 
 impl ResultTypeInfo<'_> for () {
     type ResultType = ();
-    const JNI_SIGNATURE: &'static str = jni_sig_str!(void);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(void));
     fn convert_into(self, _env: &mut jni::Env) -> Result<Self::ResultType, BridgeLayerError> {
         Ok(self)
     }
@@ -1460,7 +1762,7 @@ nice_identity_result_converter!((), "Void?");
 
 impl CallbackResultTypeInfo<'_> for () {
     type ResultType = ();
-    const JNI_RESULT_SIGNATURE: &'static str = jni_sig_str!(void);
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(void));
 
     fn convert_from_callback(
         _env: &mut jni::Env<'_>,
@@ -1472,7 +1774,7 @@ impl CallbackResultTypeInfo<'_> for () {
 
 impl ResultTypeInfo<'_> for bool {
     type ResultType = jboolean;
-    const JNI_SIGNATURE: &'static str = jni_sig_str!(boolean);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(boolean));
     fn convert_into(self, _env: &mut jni::Env) -> Result<Self::ResultType, BridgeLayerError> {
         Ok(if self { JNI_TRUE } else { JNI_FALSE })
     }
@@ -1483,7 +1785,7 @@ nice_identity_arg_converter!(bool, "Boolean");
 /// Supports all valid byte values `0..=255`.
 impl ResultTypeInfo<'_> for u8 {
     type ResultType = jint;
-    const JNI_SIGNATURE: &'static str = jni_sig_str!(int);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(int));
     fn convert_into(self, _env: &mut jni::Env) -> Result<Self::ResultType, BridgeLayerError> {
         Ok(self as jint)
     }
@@ -1504,7 +1806,7 @@ nice_identity_result_converter!(u16, "Int");
 /// Note that this is different from the implementation of [`ArgTypeInfo`] for `u32`.
 impl ResultTypeInfo<'_> for u32 {
     type ResultType = jint;
-    const JNI_SIGNATURE: &'static str = jni_sig_str!(int);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(int));
     fn convert_into(self, _env: &mut jni::Env) -> Result<Self::ResultType, BridgeLayerError> {
         // Note that we don't check bounds here.
         Ok(self as jint)
@@ -1531,12 +1833,60 @@ impl ResultTypeInfo<'_> for u64 {
     }
 }
 
+impl ResultTypeInfo<'_> for U31 {
+    type ResultType = jint;
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(int));
+    fn convert_into(self, env: &mut jni::Env) -> Result<Self::ResultType, BridgeLayerError> {
+        // Note that we don't check bounds here.
+        i32::from(self).convert_into(env)
+    }
+}
+nice_identity_result_converter!(U31, "Int");
+
+impl ResultTypeInfo<'_> for U53 {
+    type ResultType = jlong;
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(long));
+    fn convert_into(self, env: &mut jni::Env) -> Result<Self::ResultType, BridgeLayerError> {
+        // Note that we don't check bounds here.
+        i64::from(self).convert_into(env)
+    }
+}
+nice_identity_result_converter!(U53, "Long");
+
+impl ResultTypeInfo<'_> for U63 {
+    type ResultType = jlong;
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(long));
+    fn convert_into(self, env: &mut jni::Env) -> Result<Self::ResultType, BridgeLayerError> {
+        // Note that we don't check bounds here.
+        i64::from(self).convert_into(env)
+    }
+}
+nice_identity_result_converter!(U63, "Long");
+
+/// Uses a compact i32 representation for the bridge, but the nice type goes back to a boxed `Int?`.
+impl ResultTypeInfo<'_> for Option<U31> {
+    type ResultType = jint;
+    fn convert_into(self, env: &mut jni::Env<'_>) -> Result<Self::ResultType, BridgeLayerError> {
+        self.map_or(-1, i32::from).convert_into(env)
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for Option<U31> {
+    fn register_kt_result_converter(_ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        KtReturnConverter {
+            nice_type: "Int?".to_string(),
+            ffi_type: "Int".to_string(),
+            converter_function: "({ x: Int -> if (x < 0) null else x })".to_string(),
+        }
+    }
+}
+
 /// Reinterprets the bits of the timestamp's `u64` as a Java `long`.
 ///
 /// Note that this is different from the implementation of [`ArgTypeInfo`] for `Timestamp`.
 impl ResultTypeInfo<'_> for crate::protocol::Timestamp {
     type ResultType = jlong;
-    const JNI_SIGNATURE: &'static str = jni_sig_str!(long);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(long));
     fn convert_into(self, _env: &mut jni::Env) -> Result<Self::ResultType, BridgeLayerError> {
         // Note that we don't check bounds here.
         Ok(self.epoch_millis() as jlong)
@@ -1575,25 +1925,38 @@ impl ResultTypeInfo<'_> for crate::zkgroup::Timestamp {
     }
 }
 
+macro_rules! impl_result_type_info_for_option {
+    ($typ:ty, $result_ty:ty) => {
+        impl<'a> ResultTypeInfo<'a> for Option<$typ> {
+            type ResultType = Nullable<$result_ty>;
+            // Nullability is not reflected in the JNI signature.
+            const JNI_SIGNATURE: Option<FieldSignature<'static>> =
+                <$typ as ResultTypeInfo<'a>>::JNI_SIGNATURE;
+            fn convert_into(
+                self,
+                env: &mut jni::Env<'a>,
+            ) -> Result<Self::ResultType, BridgeLayerError> {
+                match self {
+                    None => Ok(Nullable::default()),
+                    Some(inner) => inner.convert_into(env).map(Nullable),
+                }
+            }
+        }
+    };
+    ($typ:ty) => {
+        impl_result_type_info_for_option!($typ, <$typ as ResultTypeInfo<'a>>::ResultType);
+    };
+}
+
 impl<'a> ResultTypeInfo<'a> for String {
     type ResultType = JString<'a>;
-    const JNI_SIGNATURE: &'static str = jni_sig_str!(java.lang.String);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(java.lang.String));
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
         new_jstring_from_owned_utf8(env, self)
     }
 }
 nice_identity_result_converter!(String, "String");
-
-impl<'a> ResultTypeInfo<'a> for Option<String> {
-    type ResultType = JString<'a>;
-    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
-        match self {
-            Some(s) => s.convert_into(env),
-            None => Ok(JString::null()),
-        }
-    }
-}
-nice_identity_result_converter!(Option<String>, "String?");
+impl_result_type_info_for_option!(String);
 
 impl<'a> ResultTypeInfo<'a> for &str {
     type ResultType = JString<'a>;
@@ -1602,16 +1965,7 @@ impl<'a> ResultTypeInfo<'a> for &str {
             .check_exceptions(env, "<&str>::convert_into")
     }
 }
-
-impl<'a> ResultTypeInfo<'a> for Option<&str> {
-    type ResultType = Nullable<JString<'a>>;
-    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
-        match self {
-            Some(s) => s.convert_into(env).map(Nullable),
-            None => Ok(Default::default()),
-        }
-    }
-}
+impl_result_type_info_for_option!(&str, JString<'a>);
 
 impl<'a> ResultTypeInfo<'a> for DeviceId {
     type ResultType = <u8 as ResultTypeInfo<'a>>::ResultType;
@@ -1623,47 +1977,74 @@ nice_identity_result_converter!(DeviceId, "org.signal.libsignal.protocol.DeviceI
 
 impl<'a> ResultTypeInfo<'a> for &[u8] {
     type ResultType = JByteArray<'a>;
-    const JNI_SIGNATURE: &'static str = jni_sig_str!([byte]);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!([byte]));
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
         env.byte_array_from_slice(self)
             .check_exceptions(env, "<&[u8]>::convert_into")
     }
 }
-
-impl<'a> ResultTypeInfo<'a> for Option<&[u8]> {
-    type ResultType = Nullable<JByteArray<'a>>;
-    const JNI_SIGNATURE: &'static str = <&'static [u8]>::JNI_SIGNATURE;
-    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
-        match self {
-            Some(s) => s.convert_into(env).map(Nullable),
-            None => Ok(Default::default()),
-        }
-    }
-}
+impl_result_type_info_for_option!(&[u8], JByteArray<'a>);
 
 impl<'a> ResultTypeInfo<'a> for Vec<u8> {
     type ResultType = JByteArray<'a>;
-    const JNI_SIGNATURE: &'static str = <&'static [u8]>::JNI_SIGNATURE;
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = <&'static [u8]>::JNI_SIGNATURE;
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
         self.deref().convert_into(env)
     }
 }
 nice_identity_result_converter!(Vec<u8>, "ByteArray");
+impl_result_type_info_for_option!(Vec<u8>);
+
+impl<'a> ResultTypeInfo<'a> for Vec<i64> {
+    type ResultType = JLongArray<'a>;
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!([long]));
+    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        JLongArray::new(env, self.len())
+            .and_then(|array| {
+                array.set_region(env, 0, &self)?;
+                Ok(array)
+            })
+            .check_exceptions(env, "Vec<i64>::convert_into")
+    }
+}
+nice_identity_result_converter!(Vec<i64>, "LongArray");
+
+impl<'a> ResultTypeInfo<'a> for Vec<U53> {
+    type ResultType = JLongArray<'a>;
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!([long]));
+    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        // Vecs are good at reusing storage.
+        self.into_iter()
+            .map(i64::from)
+            .collect_vec()
+            .convert_into(env)
+    }
+}
+nice_identity_result_converter!(Vec<U53>, "LongArray");
 
 impl<'a> ResultTypeInfo<'a> for bytes::Bytes {
     type ResultType = JByteArray<'a>;
-    const JNI_SIGNATURE: &'static str = <&'static [u8]>::JNI_SIGNATURE;
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = <&'static [u8]>::JNI_SIGNATURE;
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
         self.deref().convert_into(env)
     }
 }
 
-impl<'a> ResultTypeInfo<'a> for Option<Vec<u8>> {
-    type ResultType = Nullable<JByteArray<'a>>;
-    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
-        self.as_deref().convert_into(env)
+impl<'a> SimpleArgTypeInfo<'a> for Option<Vec<u8>> {
+    type ArgType = Nullable<JByteArray<'a>>;
+
+    fn convert_from(
+        env: &mut jni::Env<'a>,
+        Nullable(foreign): &Self::ArgType,
+    ) -> Result<Self, BridgeLayerError> {
+        if foreign.is_null() {
+            Ok(None)
+        } else {
+            Vec::<u8>::convert_from(env, foreign).map(Some)
+        }
     }
 }
+nice_identity_arg_converter!(Option<Vec<u8>>, "ByteArray?");
 
 impl<'a, const LEN: usize> SimpleArgTypeInfo<'a> for [u8; LEN] {
     type ArgType = JByteArray<'a>;
@@ -1675,10 +2056,7 @@ impl<'a, const LEN: usize> SimpleArgTypeInfo<'a> for [u8; LEN] {
         let elements = unsafe { foreign.get_elements(env, ReleaseMode::NoCopyBack) }
             .check_exceptions(env, "<&[u8; LEN]>::borrow")?;
         <&[u8; LEN]>::try_from(zerocopy::IntoBytes::as_bytes(&elements[..]))
-            .map_err(|_| BridgeLayerError::IncorrectArrayLength {
-                expected: LEN,
-                actual: elements.len(),
-            })
+            .map_err(|_| BridgeLayerError::incorrect_array_length(LEN, elements.len()))
             .copied()
     }
 }
@@ -1690,6 +2068,44 @@ impl<const LEN: usize> NiceArgConverter for [u8; LEN] {
             ffi_type: "ByteArray".to_string(),
             ffi_field_type_erased: ffi_field_type_erased::<Self>(),
             converter_function: "identity".to_string(),
+        }
+    }
+}
+
+impl<'a, const LEN: usize> SimpleArgTypeInfo<'a> for Option<[u8; LEN]> {
+    type ArgType = Nullable<JByteArray<'a>>;
+
+    fn convert_from(
+        env: &mut jni::Env<'a>,
+        Nullable(foreign): &Self::ArgType,
+    ) -> Result<Self, BridgeLayerError> {
+        if foreign.is_null() {
+            Ok(None)
+        } else {
+            <[u8; LEN]>::convert_from(env, foreign).map(Some)
+        }
+    }
+}
+#[cfg(feature = "metadata")]
+impl<const LEN: usize> NiceArgConverter for Option<[u8; LEN]> {
+    fn register_kt_arg_converter(_ctx: &mut KtMetadataContext) -> KtArgConverter {
+        KtArgConverter {
+            nice_type: "ByteArray?".to_string(),
+            ffi_type: "ByteArray?".to_string(),
+            ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+            converter_function: "identity".to_string(),
+        }
+    }
+}
+
+impl<'a, const LEN: usize> ResultTypeInfo<'a> for Option<[u8; LEN]> {
+    type ResultType = Nullable<JByteArray<'a>>;
+
+    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        if let Some(x) = self {
+            Ok(Nullable(x.convert_into(env)?))
+        } else {
+            Ok(Nullable(JByteArray::null()))
         }
     }
 }
@@ -1711,10 +2127,10 @@ impl<'storage, 'param: 'storage, 'context: 'param, const LEN: usize>
         let elements = unsafe { env.get_array_elements(foreign, ReleaseMode::NoCopyBack) }
             .check_exceptions(env, "<&[u8; LEN]>::borrow")?;
         if elements.len() != LEN {
-            return Err(BridgeLayerError::IncorrectArrayLength {
-                expected: LEN,
-                actual: elements.len(),
-            });
+            return Err(BridgeLayerError::incorrect_array_length(
+                LEN,
+                elements.len(),
+            ));
         }
         Ok(elements)
     }
@@ -1765,7 +2181,7 @@ impl<const LEN: usize> NiceResultConverter for [u8; LEN] {
 }
 
 impl<'a> ResultTypeInfo<'a> for uuid::Uuid {
-    const JNI_SIGNATURE: &'static str = jni_sig_str!(java.util.UUID);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(java.util.UUID));
     type ResultType = JavaUUID<'a>;
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
         let uuid_bytes: [u8; 16] = *self.as_bytes();
@@ -1782,15 +2198,7 @@ impl<'a> ResultTypeInfo<'a> for uuid::Uuid {
     }
 }
 nice_identity_result_converter!(uuid::Uuid, "java.util.UUID");
-
-impl<'a> ResultTypeInfo<'a> for Option<uuid::Uuid> {
-    type ResultType = Nullable<JavaUUID<'a>>;
-    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
-        self.map(|uuid| uuid.convert_into(env))
-            .unwrap_or(Ok(Default::default()))
-            .map(Nullable)
-    }
-}
+impl_result_type_info_for_option!(uuid::Uuid);
 
 /// A translation to a Java interface where the implementing class wraps the Rust handle.
 impl<'a> ResultTypeInfo<'a> for CiphertextMessage {
@@ -1862,14 +2270,14 @@ pub trait BridgeHandle: Sized + 'static {
     /// cannot guarantee it.
     unsafe fn native_handle_cast(handle: jlong) -> Result<NonNull<Self>, BridgeLayerError> {
         if handle == 0 {
-            return Err(BridgeLayerError::NullPointer(None));
+            return Err(BridgeLayerError::null_pointer(None));
         }
 
         let addr = if cfg!(feature = "jni-type-tagging") {
             if ((handle >> TYPE_TAG_POINTER_OFFSET) & 0xFF) as u8 != Self::TYPE_TAG {
-                return Err(BridgeLayerError::BadJniParameter(
-                    std::any::type_name::<Self>(),
-                ));
+                return Err(BridgeLayerError::bad_jni_parameter(std::any::type_name::<
+                    Self,
+                >()));
             }
             handle & !(0xFF << TYPE_TAG_POINTER_OFFSET)
         } else {
@@ -2048,7 +2456,7 @@ impl<'storage, 'param: 'storage, 'context: 'param> ArgTypeInfo<'storage, 'param,
 
 impl<T: BridgeHandle> ResultTypeInfo<'_> for T {
     type ResultType = ObjectHandle;
-    const JNI_SIGNATURE: &'static str = jni_sig_str!(long);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(long));
     fn convert_into(self, _env: &mut jni::Env) -> Result<Self::ResultType, BridgeLayerError> {
         Ok(T::encode_as_handle(Arc::new(self)))
     }
@@ -2056,7 +2464,7 @@ impl<T: BridgeHandle> ResultTypeInfo<'_> for T {
 
 impl<T: BridgeHandle> ResultTypeInfo<'_> for Option<T> {
     type ResultType = Nullable<ObjectHandle>;
-    const JNI_SIGNATURE: &'static str = T::JNI_SIGNATURE;
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = T::JNI_SIGNATURE;
     fn convert_into(self, env: &mut jni::Env) -> Result<Self::ResultType, BridgeLayerError> {
         match self {
             Some(obj) => obj.convert_into(env).map(Nullable),
@@ -2118,6 +2526,213 @@ impl NiceResultConverter for libsignal_net_chat::api::backups::CdnCredentials {
     }
 }
 
+impl<
+    'storage,
+    'param: 'storage,
+    'context: 'param,
+    T: ArgTypeInfo<'storage, 'param, 'context>,
+    S: BuildHasher + Default,
+> ArgTypeInfo<'storage, 'param, 'context> for HashMap<String, T, S>
+where
+    T::ArgType: Into<JObject<'param>>,
+{
+    type ArgType = JavaArrayStar<'context>;
+    type StoredType = Vec<(String, T::StoredType)>;
+
+    fn borrow(
+        env: &mut jni::Env<'context>,
+        foreign: &Self::ArgType,
+    ) -> Result<Self::StoredType, BridgeLayerError> {
+        const CONTEXT: &str = "HashMap<String, T>::borrow()";
+        let len = foreign.0.len(env).check_exceptions(env, CONTEXT)?;
+        if !len.is_multiple_of(2) {
+            return Err(BridgeLayerError::bad_argument(
+                "odd number of elements in map array".into(),
+            ));
+        }
+        let count = len / 2;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let (key, value) = foreign
+                .0
+                .get_element(env, i * 2)
+                .and_then(|key| env.cast_local::<JString>(key))
+                .and_then(|key| key.auto().try_to_string(env))
+                .and_then(|key| {
+                    foreign
+                        .0
+                        .get_element(env, i * 2 + 1)
+                        .and_then(|value| T::ArgType::try_convert(env, value.into()))
+                        .map(|value| (key, value))
+                })
+                .check_exceptions(env, CONTEXT)?;
+            let value = T::borrow(env, &value.auto())?;
+            out.push((key, value));
+        }
+        Ok(out)
+    }
+
+    fn load_from(stored: &'storage mut Self::StoredType) -> Self {
+        stored
+            .iter_mut()
+            .map(|(k, v)| (std::mem::take(k), T::load_from(v)))
+            .collect()
+    }
+}
+
+#[cfg(feature = "metadata")]
+impl<'a, 'b: 'a, 'c: 'b, T: NiceArgConverter, S> NiceArgConverter for HashMap<String, T, S>
+where
+    HashMap<String, T, S>: ArgTypeInfo<'a, 'b, 'c>,
+{
+    fn register_kt_arg_converter(ctx: &mut KtMetadataContext) -> KtArgConverter {
+        let t = T::register_kt_arg_converter(ctx);
+        KtArgConverter {
+            nice_type: format!("Map<String, {}>", t.nice_type),
+            ffi_type: "Array<*>".into(),
+            ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+            converter_function: format!(
+                "stringMapArgConverter<{}, {}>({{ {}(it) }})",
+                t.ffi_type, t.nice_type, t.converter_function
+            ),
+        }
+    }
+}
+
+/// Converts to an array of alternating keys and values.
+///
+/// This minimizes allocations compared to, say, an array of pairs.
+impl<'a, T: ResultTypeInfo<'a>, S> ResultTypeInfo<'a> for HashMap<String, T, S> {
+    type ResultType = JavaArrayStar<'a>;
+
+    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        const CONTEXT: &str = "HashMap<String, T>::convert_into()";
+        let arr = JObjectArray::<JObject>::new(env, self.len() * 2, JObject::null())
+            .check_exceptions(env, CONTEXT)?;
+        for (i, (k, v)) in self.into_iter().enumerate() {
+            let v = v.convert_into(env)?;
+            let v = box_primitive_if_needed(env, v.into())?.auto();
+            JString::from_str(env, k)
+                .map(|k| k.auto())
+                .and_then(|k| arr.set_element(env, i * 2, k))
+                .and_then(|()| arr.set_element(env, i * 2 + 1, v))
+                .check_exceptions(env, CONTEXT)?;
+        }
+        Ok(JavaArrayStar(arr))
+    }
+}
+#[cfg(feature = "metadata")]
+impl<T: NiceResultConverter, S> NiceResultConverter for HashMap<String, T, S> {
+    fn register_kt_result_converter(ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        let t = T::register_kt_result_converter(ctx);
+        KtReturnConverter {
+            nice_type: format!("Map<String, {}>", t.nice_type),
+            ffi_type: "Array<*>".into(),
+            converter_function: format!(
+                "stringMapReturnConverter<{}, {}>({{ {}(it) }})",
+                t.ffi_type, t.nice_type, t.converter_function
+            ),
+        }
+    }
+}
+
+/// Converts to an array of alternating keys and values.
+///
+/// This minimizes allocations compared to, say, an array of pairs.
+impl<'a, T: ResultTypeInfo<'a>> ResultTypeInfo<'a> for ReceiptLevelHashMap<T> {
+    type ResultType = JavaArrayStar<'a>;
+
+    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        const CONTEXT: &str = "ReceiptLevelHashMap<T>::convert_into()";
+        let arr = JObjectArray::<JObject>::new(env, self.len() * 2, JObject::null())
+            .check_exceptions(env, CONTEXT)?;
+        for (i, (k, v)) in self.into_iter().enumerate() {
+            // Preserve all bits of a receipt level.
+            let k = k as jlong;
+            let k = box_primitive_if_needed(env, k.into())?.auto();
+            let v = v.convert_into(env)?;
+            let v = box_primitive_if_needed(env, v.into())?.auto();
+            arr.set_element(env, i * 2, k)
+                .and_then(|()| arr.set_element(env, i * 2 + 1, v))
+                .check_exceptions(env, CONTEXT)?;
+        }
+        Ok(JavaArrayStar(arr))
+    }
+}
+#[cfg(feature = "metadata")]
+impl<T: NiceResultConverter> NiceResultConverter for ReceiptLevelHashMap<T> {
+    fn register_kt_result_converter(ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        let t = T::register_kt_result_converter(ctx);
+        KtReturnConverter {
+            nice_type: format!("Map<Long, {}>", t.nice_type),
+            ffi_type: "Array<*>".into(),
+            converter_function: format!(
+                "longMapReturnConverter<{}, {}>({{ {}(it) }})",
+                t.ffi_type, t.nice_type, t.converter_function
+            ),
+        }
+    }
+}
+
+impl<
+    'storage,
+    'param: 'storage,
+    'context: 'param,
+    A: ArgTypeInfo<'storage, 'param, 'context>,
+    B: ArgTypeInfo<'storage, 'param, 'context>,
+> ArgTypeInfo<'storage, 'param, 'context> for (A, B)
+where
+    A::ArgType: Into<JObject<'param>>,
+    B::ArgType: Into<JObject<'param>>,
+{
+    type ArgType = JavaArrayStar<'context>;
+    type StoredType = (A::StoredType, B::StoredType);
+
+    fn borrow(
+        env: &mut jni::Env<'context>,
+        foreign: &Self::ArgType,
+    ) -> Result<Self::StoredType, BridgeLayerError> {
+        let (a, b) = foreign
+            .0
+            .get_element(env, 0)
+            .and_then(|a| foreign.0.get_element(env, 1).map(|b| (a, b)))
+            .check_exceptions(env, "(A, B)::borrow()")?;
+        let a = A::ArgType::try_convert(env, a.into()).check_exceptions(env, "(A, B)::borrow()")?;
+        let b = B::ArgType::try_convert(env, b.into()).check_exceptions(env, "(A, B)::borrow()")?;
+        let a = A::borrow(env, &a.auto())?;
+        let b = B::borrow(env, &b.auto())?;
+        Ok((a, b))
+    }
+
+    fn load_from(stored: &'storage mut Self::StoredType) -> Self {
+        (A::load_from(&mut stored.0), B::load_from(&mut stored.1))
+    }
+}
+#[cfg(feature = "metadata")]
+impl<'a, 'b: 'a, 'c: 'b, A: NiceArgConverter, B: NiceArgConverter> NiceArgConverter for (A, B)
+where
+    (A, B): ArgTypeInfo<'a, 'b, 'c>,
+{
+    fn register_kt_arg_converter(ctx: &mut KtMetadataContext) -> KtArgConverter {
+        let a = A::register_kt_arg_converter(ctx);
+        let b = B::register_kt_arg_converter(ctx);
+        KtArgConverter {
+            nice_type: format!("Pair<{}, {}>", a.nice_type, b.nice_type),
+            ffi_type: "Array<*>".into(),
+            ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+            converter_function: format!(
+                "argPairConverter<{}, {}, {}, {}>({{ {}(it) }}, {{ {}(it) }})",
+                a.ffi_type,
+                b.ffi_type,
+                a.nice_type,
+                b.nice_type,
+                a.converter_function,
+                b.converter_function
+            ),
+        }
+    }
+}
+
 impl<'a, A: ResultTypeInfo<'a>, B: ResultTypeInfo<'a>> ResultTypeInfo<'a> for (A, B) {
     type ResultType = JavaPair<'a, A::ResultType, B::ResultType>;
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
@@ -2161,7 +2776,7 @@ where
     B::ResultType: From<JObject<'a>>,
 {
     type ResultType = JavaPair<'a, A::ResultType, B::ResultType>;
-    const JNI_RESULT_SIGNATURE: &'static str = jni_sig_str!(kotlin.Pair);
+    const JNI_RESULT_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(kotlin.Pair));
     fn convert_from_callback(
         env: &mut jni::Env<'a>,
         foreign: Self::ResultType,
@@ -2204,6 +2819,38 @@ impl<'a, A: ResultTypeInfo<'a>, B: ResultTypeInfo<'a>> ResultTypeInfo<'a> for Ve
     }
 }
 
+/// Implements the nice converters for `ServiceId` and its narrower forms, which all cross the
+/// bridge as Service-Id-FixedWidthBinary. `$kt` is the Kotlin class the app sees.
+macro_rules! nice_service_id_arg_converter {
+    ($typ:ty, $kt:expr) => {
+        #[cfg(feature = "metadata")]
+        impl NiceArgConverter for $typ {
+            fn register_kt_arg_converter(_ctx: &mut KtMetadataContext) -> KtArgConverter {
+                KtArgConverter {
+                    nice_type: $kt.into(),
+                    ffi_type: "ByteArray".to_string(),
+                    ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+                    converter_function: format!("({}::toServiceIdFixedWidthBinary)", $kt),
+                }
+            }
+        }
+    };
+}
+macro_rules! nice_service_id_result_converter {
+    ($typ:ty, $kt:expr) => {
+        #[cfg(feature = "metadata")]
+        impl NiceResultConverter for $typ {
+            fn register_kt_result_converter(_ctx: &mut KtMetadataContext) -> KtReturnConverter {
+                KtReturnConverter {
+                    nice_type: $kt.into(),
+                    ffi_type: "ByteArray".to_string(),
+                    converter_function: format!("{}.parseFromFixedWidthBinary", $kt),
+                }
+            }
+        }
+    };
+}
+
 impl<'a> ResultTypeInfo<'a> for ServiceId {
     type ResultType = JByteArray<'a>;
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
@@ -2211,17 +2858,7 @@ impl<'a> ResultTypeInfo<'a> for ServiceId {
             .check_exceptions(env, "ServiceId::convert_into")
     }
 }
-#[cfg(feature = "metadata")]
-impl NiceResultConverter for ServiceId {
-    fn register_kt_result_converter(_ctx: &mut KtMetadataContext) -> KtReturnConverter {
-        KtReturnConverter {
-            nice_type: "org.signal.libsignal.protocol.ServiceId".to_string(),
-            ffi_type: "ByteArray".to_string(),
-            converter_function: "org.signal.libsignal.protocol.ServiceId.parseFromFixedWidthBinary"
-                .to_string(),
-        }
-    }
-}
+nice_service_id_result_converter!(ServiceId, "org.signal.libsignal.protocol.ServiceId");
 
 impl<'a> ResultTypeInfo<'a> for Aci {
     type ResultType = JByteArray<'a>;
@@ -2229,6 +2866,7 @@ impl<'a> ResultTypeInfo<'a> for Aci {
         ServiceId::from(self).convert_into(env)
     }
 }
+nice_service_id_result_converter!(Aci, "org.signal.libsignal.protocol.ServiceId.Aci");
 
 impl<'a> ResultTypeInfo<'a> for Pni {
     type ResultType = JByteArray<'a>;
@@ -2236,23 +2874,7 @@ impl<'a> ResultTypeInfo<'a> for Pni {
         ServiceId::from(self).convert_into(env)
     }
 }
-
-macro_rules! impl_result_type_info_for_option {
-    ($typ:ty) => {
-        impl<'a> ResultTypeInfo<'a> for Option<$typ> {
-            type ResultType = <$typ as ResultTypeInfo<'a>>::ResultType;
-            fn convert_into(
-                self,
-                env: &mut jni::Env<'a>,
-            ) -> Result<Self::ResultType, BridgeLayerError> {
-                match self {
-                    None => Ok(Self::ResultType::default()),
-                    Some(inner) => inner.convert_into(env),
-                }
-            }
-        }
-    };
-}
+nice_service_id_result_converter!(Pni, "org.signal.libsignal.protocol.ServiceId.Pni");
 
 impl_result_type_info_for_option!(Aci);
 impl_result_type_info_for_option!(Pni);
@@ -2290,6 +2912,29 @@ where
     }
 }
 
+#[cfg(feature = "metadata")]
+impl<T> NiceArgConverter for Serialized<T>
+where
+    T: FixedLengthBincodeSerializable,
+    for<'a> Serialized<T>: SimpleArgTypeInfo<'a>,
+{
+    fn register_kt_arg_converter(_ctx: &mut KtMetadataContext) -> KtArgConverter {
+        assert!(
+            !T::JNI_CLASS.is_empty(),
+            "need to specify JNI_CLASS for {} to use it with nice bridging",
+            std::any::type_name::<T>()
+        );
+        KtArgConverter {
+            nice_type: T::JNI_CLASS.to_owned(),
+            ffi_type: "ByteArray".to_owned(),
+            ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+            converter_function:
+                "(org.signal.libsignal.zkgroup.internal.ByteArray::getInternalContentsForJNI)"
+                    .to_owned(),
+        }
+    }
+}
+
 impl<'a> SimpleArgTypeInfo<'a> for ObjectHandle {
     type ArgType = ObjectHandle;
 
@@ -2301,7 +2946,7 @@ impl<'a> SimpleArgTypeInfo<'a> for ObjectHandle {
     }
 }
 
-impl<'a, T, P> SimpleArgTypeInfo<'a> for AsType<T, P>
+impl<'a, T, P, const LABEL: u128> SimpleArgTypeInfo<'a> for AsType<T, P, LABEL>
 where
     P: SimpleArgTypeInfo<'a> + TryInto<T, Error: Display>,
 {
@@ -2314,12 +2959,87 @@ where
         let p = P::convert_from(env, foreign)?;
         p.try_into()
             .map_err(|e| {
-                BridgeLayerError::BadArgument(format!(
-                    "invalid {}: {e}",
-                    std::any::type_name::<T>()
+                BridgeLayerError::bad_argument(format!(
+                    "invalid {} {}: {e}",
+                    std::any::type_name::<T>(),
+                    DisplayIntLabel(LABEL),
                 ))
             })
             .map(AsType::from)
+    }
+}
+
+// Note that we do *not* have a blanket NiceArgConverter impl for AsType;
+// the nice form of each type is going to be different.
+#[cfg(feature = "metadata")]
+impl<const LABEL: u128> NiceArgConverter for AsType<ServiceIdKind, u8, LABEL> {
+    fn register_kt_arg_converter(_ctx: &mut KtMetadataContext) -> KtArgConverter {
+        KtArgConverter {
+            nice_type: "org.signal.libsignal.protocol.ServiceId.Kind".to_owned(),
+            ffi_type: "Int".to_owned(),
+            ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+            converter_function: "(org.signal.libsignal.protocol.ServiceId.Kind::ordinal)"
+                .to_owned(),
+        }
+    }
+}
+
+#[cfg(feature = "metadata")]
+impl<const LABEL: u128> NiceArgConverter
+    for AsType<libsignal_provisioning::ProvisioningType, u8, LABEL>
+{
+    fn register_kt_arg_converter(_ctx: &mut KtMetadataContext) -> KtArgConverter {
+        KtArgConverter {
+            nice_type: "org.signal.libsignal.provisioning.ProvisioningType".to_owned(),
+            ffi_type: "Int".to_owned(),
+            ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+            converter_function: "(org.signal.libsignal.provisioning.ProvisioningType::ordinal)"
+                .to_owned(),
+        }
+    }
+}
+
+impl<'a, T, P, const LABEL: u128> ResultTypeInfo<'a> for AsType<T, P, LABEL>
+where
+    P: TryFrom<T, Error: Display> + ResultTypeInfo<'a>,
+{
+    type ResultType = P::ResultType;
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = P::JNI_SIGNATURE;
+    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        P::try_from(self.into_inner())
+            .unwrap_or_else(|e| {
+                // If we get here, libsignal is at fault for trying to use 'P' to pass values of type 'T'.
+                panic!(
+                    "unable to convert {} {} to {}: {e}",
+                    std::any::type_name::<T>(),
+                    DisplayIntLabel(LABEL),
+                    std::any::type_name::<P>(),
+                )
+            })
+            .convert_into(env)
+    }
+}
+
+// Note that we do *not* have a blanket NiceResultConverter impl for AsType;
+// the nice form of each type is going to be different.
+#[cfg(feature = "metadata")]
+impl<const LABEL: u128> NiceResultConverter for AsType<u32, i32, LABEL> {
+    fn register_kt_result_converter(_ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        KtReturnConverter {
+            nice_type: "Int".into(),
+            ffi_type: "Int".into(),
+            converter_function: "identity".to_string(),
+        }
+    }
+}
+#[cfg(feature = "metadata")]
+impl<const LABEL: u128> NiceResultConverter for AsType<u64, i64, LABEL> {
+    fn register_kt_result_converter(_ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        KtReturnConverter {
+            nice_type: "Long".into(),
+            ffi_type: "Long".into(),
+            converter_function: "identity".to_string(),
+        }
     }
 }
 
@@ -2332,22 +3052,11 @@ impl<'a> SimpleArgTypeInfo<'a> for ServiceId {
             .as_ref()
             .and_then(Self::parse_from_service_id_fixed_width_binary)
             .ok_or_else(|| {
-                BridgeLayerError::BadArgument("invalid Service-Id-FixedWidthBinary".to_string())
+                BridgeLayerError::bad_argument("invalid Service-Id-FixedWidthBinary".to_string())
             })
     }
 }
-#[cfg(feature = "metadata")]
-impl NiceArgConverter for ServiceId {
-    fn register_kt_arg_converter(_: &mut KtMetadataContext) -> KtArgConverter {
-        KtArgConverter {
-            nice_type: "org.signal.libsignal.protocol.ServiceId".to_string(),
-            ffi_type: "ByteArray".to_string(),
-            ffi_field_type_erased: ffi_field_type_erased::<Self>(),
-            converter_function:
-                "(org.signal.libsignal.protocol.ServiceId::toServiceIdFixedWidthBinary)".to_string(),
-        }
-    }
-}
+nice_service_id_arg_converter!(ServiceId, "org.signal.libsignal.protocol.ServiceId");
 
 impl<'a> SimpleArgTypeInfo<'a> for Aci {
     type ArgType = JByteArray<'a>;
@@ -2357,9 +3066,10 @@ impl<'a> SimpleArgTypeInfo<'a> for Aci {
     ) -> Result<Self, BridgeLayerError> {
         ServiceId::convert_from(env, foreign)?
             .try_into()
-            .map_err(|_| BridgeLayerError::BadArgument("not an ACI".to_string()))
+            .map_err(|_| BridgeLayerError::bad_argument("not an ACI".to_string()))
     }
 }
+nice_service_id_arg_converter!(Aci, "org.signal.libsignal.protocol.ServiceId.Aci");
 
 impl<'a> SimpleArgTypeInfo<'a> for Pni {
     type ArgType = JByteArray<'a>;
@@ -2369,7 +3079,7 @@ impl<'a> SimpleArgTypeInfo<'a> for Pni {
     ) -> Result<Self, BridgeLayerError> {
         ServiceId::convert_from(env, foreign)?
             .try_into()
-            .map_err(|_| BridgeLayerError::BadArgument("not a PNI".to_string()))
+            .map_err(|_| BridgeLayerError::bad_argument("not a PNI".to_string()))
     }
 }
 
@@ -2512,7 +3222,7 @@ impl<'a> SimpleArgTypeInfo<'a> for crate::net::registration::SignedPublicPreKey 
         let (key_id, public_key, signature) = values;
 
         let key_id = key_id.try_into().map_err(|_| {
-            BridgeLayerError::IntegerOverflow("id field is out of bounds".to_owned())
+            BridgeLayerError::integer_overflow("id field is out of bounds".to_owned())
         })?;
 
         let public_key = {
@@ -2535,7 +3245,7 @@ impl<'a> SimpleArgTypeInfo<'a> for crate::net::registration::SignedPublicPreKey 
                 .transpose()
             })
             .unwrap_or_else(|| {
-                Err(BridgeLayerError::BadArgument(
+                Err(BridgeLayerError::bad_argument(
                     "publicKey type is not supported".to_owned(),
                 ))
             })?
@@ -2572,6 +3282,24 @@ where
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
         let result = zkgroup::serialize(self.deref());
         result.convert_into(env)
+    }
+}
+#[cfg(feature = "metadata")]
+impl<T> NiceResultConverter for Serialized<T>
+where
+    T: FixedLengthBincodeSerializable,
+{
+    fn register_kt_result_converter(_ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        assert!(
+            !T::JNI_CLASS.is_empty(),
+            "need to specify JNI_CLASS for {} to use it with nice bridging",
+            std::any::type_name::<T>()
+        );
+        KtReturnConverter {
+            nice_type: T::JNI_CLASS.to_owned(),
+            ffi_type: "ByteArray".to_owned(),
+            converter_function: T::JNI_CLASS.to_owned(),
+        }
     }
 }
 
@@ -2703,6 +3431,95 @@ impl<'a> ResultTypeInfo<'a> for libsignal_net_chat::api::ChallengeOption {
         .check_exceptions(env, "ChallengeOption::convert_into")
     }
 }
+
+impl<'a> SimpleArgTypeInfo<'a> for f32 {
+    type ArgType = ::jni::sys::jfloat;
+
+    fn convert_from(
+        _env: &mut jni::Env<'a>,
+        foreign: &Self::ArgType,
+    ) -> Result<Self, BridgeLayerError> {
+        Ok(*foreign)
+    }
+}
+nice_identity_arg_converter!(f32, "Float");
+impl<'a> SimpleArgTypeInfo<'a> for Option<f32> {
+    type ArgType = JavaOptionalFloat<'a>;
+
+    fn convert_from(
+        env: &mut jni::Env<'a>,
+        JavaOptionalFloat(foreign): &Self::ArgType,
+    ) -> Result<Self, BridgeLayerError> {
+        if foreign.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(call_method_checked(
+            env,
+            foreign,
+            "floatValue",
+            jni_args!(() -> float),
+        )?))
+    }
+}
+nice_identity_arg_converter!(Option<f32>, "Float?");
+
+impl<'a> ResultTypeInfo<'a> for Option<f32> {
+    type ResultType = JavaOptionalFloat<'a>;
+    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        if let Some(x) = self {
+            new_instance(
+                env,
+                ClassName("java.lang.Float"),
+                jni_args!((x => float) -> void),
+            )
+            .map(JavaOptionalFloat)
+        } else {
+            Ok(Default::default())
+        }
+    }
+}
+nice_identity_result_converter!(Option<f32>, "Float?");
+
+impl<'a> ResultTypeInfo<'a> for f32 {
+    type ResultType = ::jni::sys::jfloat;
+
+    fn convert_into(self, _env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        Ok(self)
+    }
+}
+nice_identity_result_converter!(f32, "Float");
+
+impl<'a> SimpleArgTypeInfo<'a> for Option<bool> {
+    type ArgType = JavaOptionalBoolean<'a>;
+
+    fn convert_from(
+        env: &mut jni::Env<'a>,
+        JavaOptionalBoolean(foreign): &Self::ArgType,
+    ) -> Result<Self, BridgeLayerError> {
+        if foreign.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(call_method_checked(
+            env,
+            foreign,
+            "booleanValue",
+            jni_args!(() -> bool),
+        )?))
+    }
+}
+nice_identity_arg_converter!(Option<bool>, "Boolean?");
+
+impl<'a> ResultTypeInfo<'a> for Option<bool> {
+    type ResultType = JavaOptionalBoolean<'a>;
+    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        if let Some(x) = self {
+            box_primitive_if_needed(env, JValueOwned::from(x)).map(JavaOptionalBoolean)
+        } else {
+            Ok(Default::default())
+        }
+    }
+}
+nice_identity_result_converter!(Option<bool>, "Boolean?");
 
 impl<'a> ResultTypeInfo<'a> for &'_ [libsignal_net_chat::api::ChallengeOption] {
     type ResultType = JObjectArray<'a>;
@@ -2909,7 +3726,7 @@ impl<'a> ResultTypeInfo<'a>
 
 impl<'a, T: JniError + Send + 'static> ResultTypeInfo<'a> for crate::support::BridgedError<T> {
     type ResultType = JThrowable<'a>;
-    const JNI_SIGNATURE: &'static str = jni_sig_str!(java.lang.Throwable);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(java.lang.Throwable));
 
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
         Some(self).convert_into(env).map(|Nullable(value)| value)
@@ -2930,7 +3747,7 @@ impl<'a, T: JniError + Send + 'static> ResultTypeInfo<'a>
     for Option<crate::support::BridgedError<T>>
 {
     type ResultType = Nullable<JThrowable<'a>>;
-    const JNI_SIGNATURE: &'static str = jni_sig_str!(java.lang.Throwable);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(java.lang.Throwable));
 
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
         match self {
@@ -2941,22 +3758,12 @@ impl<'a, T: JniError + Send + 'static> ResultTypeInfo<'a>
         }
     }
 }
-#[cfg(feature = "metadata")]
-impl<T> NiceResultConverter for Option<crate::support::BridgedError<T>> {
-    fn register_kt_result_converter(_ctx: &mut KtMetadataContext) -> KtReturnConverter {
-        KtReturnConverter {
-            nice_type: "Throwable?".to_string(),
-            ffi_type: "Throwable?".to_string(),
-            converter_function: "identity".to_string(),
-        }
-    }
-}
 
 impl<'a, T: JniError + Send + 'static> ResultTypeInfo<'a>
     for Option<BulkPolledStreamTerminationReason<T>>
 {
     type ResultType = Nullable<JObject<'a>>;
-    const JNI_SIGNATURE: &'static str = jni_sig_str!(java.lang.Object);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(java.lang.Object));
 
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
         match self {
@@ -2994,10 +3801,57 @@ impl<T> NiceResultConverter for Option<BulkPolledStreamTerminationReason<T>> {
     }
 }
 
+// This constant isn't available from libc on windows.
+const MAP_FAILED: *mut std::ffi::c_void = !0 as *mut std::ffi::c_void;
+#[cfg(not(windows))]
+#[test]
+fn test_map_failed_matches() {
+    assert_eq!(libc::MAP_FAILED, MAP_FAILED);
+}
+
+/// A low-level three-state enum: 0 (fingerprint matched), `MAP_FAILED` (account not found), or a
+/// valid pointer (new key).
+///
+/// `MAP_FAILED` was chosen because it's an existing C pointer sentinel value, even though it won't
+/// be aligned to match `PublicKey`. This is fine as long as we don't try to load from it
+/// (which wouldn't work anyway) or convert it to a reference.
+impl<'a> ResultTypeInfo<'a> for libsignal_net_chat::grpc::keys::IdentityKeyOutcome {
+    type ResultType = i64;
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!(long));
+
+    fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        match self {
+            Self::NewKey(key) => key.convert_into(env).map(|handle| handle.0),
+            Self::AccountNotFound => Ok(MAP_FAILED
+                .addr()
+                .cast_signed()
+                .try_into()
+                .expect("i64 > isize")),
+            Self::Matched => Ok(0),
+        }
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for libsignal_net_chat::grpc::keys::IdentityKeyOutcome {
+    fn register_kt_result_converter(_ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        KtReturnConverter {
+            // Kotlin doesn't have a union type `(Unit | IdentityKey)`; we'll leave it to consumers
+            // to deal with.
+            nice_type: "Any?".to_string(),
+            ffi_type: "Long".to_string(),
+            converter_function: "(org.signal.libsignal.net.CheckIdentityKeysOutcome::caseFromFfi)"
+                .to_string(),
+        }
+    }
+}
+
 impl<'a> ResultTypeInfo<'a> for PreKeysResponse {
     type ResultType = JObject<'a>;
 
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
+        let Nullable(unidentified_access_key_fingerprint) =
+            self.unidentified_access_key_fingerprint.convert_into(env)?;
+        let unrestricted_unidentified_access = self.unrestricted_unidentified_access;
         let ik = self.identity_key.into_public_key().convert_into(env)?;
         let ik = new_instance(
             env,
@@ -3025,12 +3879,25 @@ impl<'a> ResultTypeInfo<'a> for PreKeysResponse {
             })?;
         new_instance(
             env,
-            ClassName("kotlin.Pair"),
+            ClassName("org.signal.libsignal.net.PreKeysResponse"),
             jni_args!((
-                ik => java.lang.Object,
-                pre_key_bundles => java.lang.Object,
+                ik => org.signal.libsignal.protocol.ecc.ECPublicKey,
+                pre_key_bundles => [org.signal.libsignal.protocol.state.PreKeyBundle],
+                unidentified_access_key_fingerprint => [byte],
+                unrestricted_unidentified_access => boolean,
             ) -> void),
         )
+    }
+}
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for PreKeysResponse {
+    fn register_kt_result_converter(_ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        KtReturnConverter {
+            nice_type: "org.signal.libsignal.net.PreKeysResponse".to_owned(),
+            ffi_type: "Object".to_owned(),
+            converter_function: "downcastFromObject<org.signal.libsignal.net.PreKeysResponse>"
+                .to_owned(),
+        }
     }
 }
 
@@ -3054,7 +3921,7 @@ where
                 // This is not *really* the correct error, it will produce an
                 // IllegalArgumentException even though we're making a result. But also we shouldn't
                 // in practice try to return arrays of 2 billion objects.
-                BridgeLayerError::IntegerOverflow(format!("{len}_usize to i32"))
+                BridgeLayerError::integer_overflow(format!("{len}_usize to i32"))
             })?,
             element_type,
             JavaObject::null(),
@@ -3119,7 +3986,7 @@ impl<T: NiceResultConverter> NiceResultConverter for BridgeVec<T> {
 
 impl<'a> ResultTypeInfo<'a> for Box<[String]> {
     type ResultType = JObjectArray<'a>;
-    const JNI_SIGNATURE: &'static str = jni_sig_str!([java.lang.String]);
+    const JNI_SIGNATURE: Option<FieldSignature<'static>> = Some(jni_sig!([java.lang.String]));
     fn convert_into(self, env: &mut jni::Env<'a>) -> Result<Self::ResultType, BridgeLayerError> {
         let element_class = find_class(env, ClassName("java.lang.String"))
             .check_exceptions(env, "Box<[String]>::convert_into")?;
@@ -3153,7 +4020,7 @@ impl<'a> ResultTypeInfo<'a> for MessageBackupValidationOutcome {
             element_class,
             found_unknown_fields.into_iter().map(|f| f.to_string()),
         )?;
-        let error_message = error_message.convert_into(env)?;
+        let Nullable(error_message) = error_message.convert_into(env)?;
 
         new_instance(
             env,
@@ -3313,438 +4180,79 @@ impl ResultTypeInfo<'_> for i64 {
 nice_identity_result_converter!(i64, "Long");
 nice_identity_arg_converter!(i64, "Long");
 
-/// Syntactically translates `bridge_fn` argument types to JNI types for `cbindgen` and
-/// `gen_java_decl.py`.
-///
-/// This is a syntactic transformation (because that's how Rust macros work), so new argument types
-/// will need to be added here directly even if they already implement [`ArgTypeInfo`]. The default
-/// behavior for references is to assume they're opaque handles to Rust values; the default
-/// behavior for `&mut dyn Foo` is to assume there's a type called `jni::JavaFoo`.
-///
-/// The `'local` lifetime represents the lifetime of the JNI context.
-#[macro_export]
-macro_rules! jni_arg_type {
-    (u8) => {
-        // Note: not a jbyte. It's better to preserve the signedness here.
-        ::jni::sys::jint
-    };
-    (u16) => {
-        ::jni::sys::jint
-    };
-    (i32) => {
-        ::jni::sys::jint
-    };
-    (u32) => {
-        ::jni::sys::jint
-    };
-    (Option<u32>) => {
-        ::jni::sys::jint
-    };
-    (u64) => {
-        ::jni::sys::jlong
-    };
-    (f64) => {
-        ::jni::sys::jdouble
-    };
-    (bool) => {
-        ::jni::sys::jboolean
-    };
-    (String) => {
-        ::jni::objects::JString<'local>
-    };
-    (Option<String>) => {
-        $crate::jni::Nullable<::jni::objects::JString<'local>>
-    };
-    (&[u8]) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Option<&[u8]>) => {
-        $crate::jni::Nullable<::jni::objects::JByteArray<'local>>
-    };
-    (Option<Box<dyn ChatListener> >) =>{
-        $crate::jni::Nullable<jni::JavaBridgeChatListener<'local>>
-    };
-    (Box<dyn ChatListener >) =>{
-        jni::JavaBridgeChatListener<'local>
-    };
-    (Box<dyn ProvisioningListener >) =>{
-        jni::JavaBridgeProvisioningListener<'local>
-    };
-    (Box<dyn ConnectChatBridge >) =>{
-        $crate::jni::JavaConnectChatBridge<'local>
-    };
-    (RegistrationCreateSessionRequest) => {
-        ::jni::objects::JObject<'local>
-    };
-    (RegistrationPushToken) => {
-        ::jni::objects::JString<'local>
-    };
-    (SignedPublicPreKey) => {
-        jni::JavaSignedPublicPreKey<'local>
-    };
-    (DeviceId) => {
-        ::jni::sys::jint
-    };
-    (&mut [u8]) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (&[u8; $len:expr]) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    ([u8; $len:expr]) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Box<[u8]>) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Box<[u32]>) => {
-        ::jni::objects::JIntArray<'local>
-    };
-    (Box<[String]>) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-    (LanguageList) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-    (&BackupKey) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Option<Box<[u8]> >) => {
-        $crate::jni::Nullable<::jni::objects::JByteArray<'local>>
-    };
-    (Option<&[u8; $len:expr] >) => {
-        $crate::jni::Nullable<::jni::objects::JByteArray<'local>>
-    };
-    (ServiceId) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Aci) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Pni) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (AccountEntropyPool) => {
-        ::jni::objects::JString<'local>
-    };
-    (MultiRecipientSendAuthorization) => {
-        $crate::jni::Nullable<::jni::objects::JByteArray<'local>>
-    };
-    (ServiceIdSequence<'_>) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (::zkgroup::backups::BackupAuthCredential) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (::zkgroup::generic_server_params::GenericServerPublicParams) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Vec<u8>) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Vec<&[u8]>) => {
-        jni::JavaByteBufferArray<'local>
-    };
-    (Vec<Vec<u8> >) => {
-        jni::JavaArrayOfByteArray<'local>
-    };
-    (Timestamp) => {
-        ::jni::sys::jlong
-    };
-    (RandomNumberGenerator) => {
-        ::jni::sys::jlong
-    };
-    (Uuid) => {
-        $crate::jni::JavaUUID<'local>
-    };
-    (E164) => {
-        ::jni::objects::JString<'local>
-    };
-    (Option<E164>) => {
-        $crate::jni::Nullable<::jni::objects::JString<'local>>
-    };
-    (GroupSendFullToken) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (jni::CiphertextMessageRef) => {
-        $crate::jni::JavaCiphertextMessage<'local>
-    };
-    (&[jni::CiphertextMessageRef<'_>]) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-    (& [& $typ:ty]) => {
-        ::jni::objects::JLongArray<'local>
-    };
-    (&mut dyn $typ:ty) => {
-        ::paste::paste!(jni::[<Java $typ>]<'local>)
-    };
-    (Option<&dyn $typ:ty>) => {
-        ::paste::paste!($crate::jni::Nullable<jni::[<Java $typ>]<'local>>)
-    };
-    (BridgeHandleRef<$lt:lifetime, $typ:ty>) => {
-        $crate::jni::JavaSimpleOwner<'local>
-    };
-    (ObjectHandle) => {
-        $crate::jni::ObjectHandle
-    };
-    (& $typ:ty) => {
-        $crate::jni::ObjectHandle
-    };
-    (&mut $typ:ty) => {
-        $crate::jni::ObjectHandle
-    };
-    (Option<& $typ:ty>) => {
-        $crate::jni::ObjectHandle
-    };
-    (Serialized<$typ:ident>) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (AsType<$typ:ident, $bridged:ident>) => {
-        $crate::jni_arg_type!($bridged)
-    };
-    (CreateSession) => {
-        $crate::jni::JObject<'local>
-    };
-    (TestingFutureCancellationGuard) => { $crate::jni::ObjectHandle };
-    (DeviceSpecifier) => {
-        ::jni::sys::jint
-    };
-    (BridgeVec<$ty:ty>) => {
-        $crate::jni::JavaArrayStar<'local>
-    };
+impl_result_type_info_for_option!(BridgeWebAuthnAuthenticationParameters);
+impl_result_type_info_for_option!(crate::net::chat::remote_derives::TaggedBadges);
+impl_result_type_info_for_option!(AvatarUploadCredential);
+impl_result_type_info_for_option!(crate::net::chat::remote_derives::BackupEntitlement);
+impl_result_type_info_for_option!(ProfileKeyVersion);
+impl_result_type_info_for_option!(crate::net::chat::remote_derives::FetchedProfile);
 
-    (Ignored<$typ:ty>) => (::jni::objects::JObject<'local>);
-
-    // For use in callbacks.
-    (Result<$typ:tt $(, $ignored:ty)?>) => (jni_arg_type!($typ));
-    (Result<$typ:tt<$($args:tt),+> $(, $ignored:ty)?>) => (jni_arg_type!($typ<$($args),+>));
-    (Option<$typ:ty>) => ($crate::jni::Nullable<jni_arg_type!($typ)>);
-    (()) => (());
-    (($a:tt, $b:tt)) => {
-        $crate::jni::JavaPair<'local, $crate::jni_arg_type!($a), $crate::jni_arg_type!($b)>
+macro_rules! simple_arg_type_option {
+    ($ty:ty) => {
+        impl<'a> SimpleArgTypeInfo<'a> for Option<$ty> {
+            type ArgType = Nullable<<$ty as SimpleArgTypeInfo<'a>>::ArgType>;
+            fn convert_from(
+                env: &mut jni::Env<'a>,
+                Nullable(foreign): &Self::ArgType,
+            ) -> Result<Self, BridgeLayerError> {
+                if foreign.is_null() {
+                    Ok(None)
+                } else {
+                    SimpleArgTypeInfo::convert_from(env, foreign).map(Some)
+                }
+            }
+        }
+        #[cfg(feature = "metadata")]
+        impl NiceArgConverter for Option<$ty> {
+            fn register_kt_arg_converter(ctx: &mut KtMetadataContext) -> KtArgConverter {
+                let inner = <$ty as NiceArgConverter>::register_kt_arg_converter(ctx);
+                KtArgConverter {
+                    nice_type: format!("{}?", inner.nice_type),
+                    ffi_type: format!("{}?", inner.ffi_type),
+                    ffi_field_type_erased: ffi_field_type_erased::<Self>(),
+                    converter_function: format!(
+                        "({{ optionArg: {}? -> optionArg?.let<{}, {}> {{ {}(it) }} }})",
+                        inner.nice_type, inner.nice_type, inner.ffi_type, inner.converter_function
+                    ),
+                }
+            }
+        }
     };
-    ($typ:ty) => (::jni::objects::JObject<'local>);
+}
+simple_arg_type_option!(ProfileKeyVersion);
+
+#[cfg(feature = "metadata")]
+impl NiceResultConverter for Option<SenderCertificate> {
+    fn register_kt_result_converter(ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        let non_optional = SenderCertificate::register_kt_result_converter(ctx);
+        KtReturnConverter {
+            nice_type: format!("{}?", non_optional.nice_type),
+            // A null handle is 0, not a null reference.
+            converter_function: format!(
+                "({{ handle: {} -> if (handle == 0L) null else {}(handle) }})",
+                non_optional.ffi_type, non_optional.converter_function
+            ),
+            ffi_type: non_optional.ffi_type,
+        }
+    }
 }
 
-/// Syntactically translates `bridge_fn` result types to JNI types for `cbindgen` and
-/// `gen_java_decl.py`.
-///
-/// This is a syntactic transformation (because that's how Rust macros work), so new result types
-/// will need to be added here directly even if they already implement [`ResultTypeInfo`]. The
-/// default behavior is to assume we're returning an opaque handle to a Rust value.
-///
-/// The `'local` lifetime represents the lifetime of the JNI context.
-#[macro_export]
-macro_rules! jni_result_type {
-    // These rules only match a single token for a Result's success type, or
-    // Option's inner type.  We can't use `:ty` because we need the resulting
-    // tokens to be matched recursively rather than treated as a single unit,
-    // and we can't match multiple tokens because Rust's macros match eagerly.
-    // Therefore, if you need to return a more complicated Result or Option
-    // type, you'll have to add another rule for its form.
-    (std::result::Result<$($rest:tt)+) => {
-        jni_result_type!(Result<$($rest)+)
-    };
-    (Result<Vec<Vec<u8> > $(, $_:ty)?>) => {
-        $crate::jni::Throwing<::jni::objects::JObjectArray<'local>>
-    };
-    (Result<$typ:tt $(, $_:ty)?>) => {
-        $crate::jni::Throwing<jni_result_type!($typ)>
-    };
-    (Result<&$typ:tt $(, $_:ty)?>) => {
-        $crate::jni::Throwing<jni_result_type!(&$typ)>
-    };
-    (Result<Option<&$typ:tt> $(, $_:ty)?>) => {
-        $crate::jni::Throwing<jni_result_type!(Option<&$typ>)>
-    };
-    (Result<Option<$typ:tt<$($args:tt),+> > $(, $_:ty)?>) => {
-        $crate::jni::Throwing<jni_result_type!(Option<$typ<$($args),+> >)>
-    };
-    (Result<$typ:tt<$($args:tt),+> $(, $_:ty)?>) => {
-        $crate::jni::Throwing<jni_result_type!($typ<$($args),+>)>
-    };
-    (Result<($a:tt, $b:tt>)) => {
-        $crate::jni::Throwing<jni_result_type!(($a, $b))>
-    };
-    (Result<($a:tt<$($aargs:tt),+>, $b:tt<$($bargs:tt),+>) $(, $_:ty)?>) => {
-        $crate::jni::Throwing<jni_result_type!(($a<$($aargs),+>, $b<$($bargs),+>))>
-    };
-    (Option<u32>) => {
-        ::jni::sys::jint
-    };
-    (Option<u64>) => {
-        ::jni::sys::jlong
-    };
-    (Option<$typ:tt>) => {
-        $crate::jni::Nullable<$crate::jni_result_type!($typ)>
-    };
-    (Option<&$typ:tt>) => {
-        $crate::jni::Nullable<$crate::jni_result_type!(&$typ)>
-    };
-    (Option<$typ:tt<$($args:tt),+> >) => {
-        $crate::jni::Nullable<$crate::jni_result_type!($typ<$($args),+>)>
-    };
-    (()) => {
-        ()
-    };
-    (($a:tt, $b:tt)) => {
-        $crate::jni::JavaPair<'local, $crate::jni_result_type!($a), $crate::jni_result_type!($b)>
-    };
-    (($a:tt<$($aargs:tt),+>, $b:tt<$($bargs:tt),+>)) => {
-        $crate::jni::JavaPair<'local, $crate::jni_result_type!($a<$($aargs),+>), $crate::jni_result_type!($b<$($bargs),+>)>
-    };
-    (bool) => {
-        ::jni::sys::jboolean
-    };
-    (u8) => {
-        // Note: not a jbyte. It's better to preserve the signedness here.
-        ::jni::sys::jint
-    };
-    (u16) => {
-        // Note: not a jshort. It's better to preserve the signedness here.
-        ::jni::sys::jint
-    };
-    (i32) => {
-        ::jni::sys::jint
-    };
-    (u32) => {
-        ::jni::sys::jint
-    };
-    (u64) => {
-        ::jni::sys::jlong
-    };
-    (DeviceId) => {
-        ::jni::sys::jint
-    };
-    (&str) => {
-        ::jni::objects::JString<'local>
-    };
-    (String) => {
-        ::jni::objects::JString<'local>
-    };
-    (Uuid) => {
-        $crate::jni::JavaUUID<'local>
-    };
-    (Timestamp) => {
-        ::jni::sys::jlong
-    };
-    (&[u8]) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Vec<u8>) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Vec<Vec<u8> >) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-    (bytes::Bytes) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (&[String]) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-    (Box<[String]>) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-    (Box<[Vec<u8>]>) => {
-        $crate::jni::JavaArrayOfByteArray<'local>
-    };
-    (Cds2Metrics) => {
-        $crate::jni::JavaMap<'local>
-    };
-    ([u8; $len:expr]) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (ServiceId) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Aci) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Pni) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (MessageBackupValidationOutcome) => {
-        ::jni::objects::JObject<'local>
-    };
-    (MessageBackupReadOutcome) => {
-        ::jni::objects::JObject<'local>
-    };
-    (LookupResponse) => {
-        ::jni::objects::JObject<'local>
-    };
-    (ChatResponse) => {
-        ::jni::objects::JObject<'local>
-    };
-    (CiphertextMessage) => {
-        jni::JavaCiphertextMessage<'local>
-    };
-    (Vec<ServiceId>) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-    (Box<[ChallengeOption] >) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-    (Box<[RegisterResponseBadge] >) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-    (CheckSvr2CredentialsResponse) => {
-        $crate::jni::JavaMap<'local>
-    };
-    (PreKeysResponse) => {
-        ::jni::objects::JObject<'local>
-    };
-    (Serialized<$typ:ident>) => {
-        ::jni::objects::JByteArray<'local>
-    };
-    (Ignored<$typ:ty>) => {
-        ::jni::objects::JObject<'local>
-    };
-    (Vec<JsonFrameExportResult>) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-    (UploadForm) => {
-        ::jni::objects::JObject<'local>
-    };
-    (CdnCredentials) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-    (BridgeVec<$ty:ty>) => {
-        $crate::jni::JavaArrayStar<'local>
-    };
-    (BridgedError<$typ:ty>) => {
-        ::jni::objects::JThrowable<'local>
-    };
-    (Option<BridgedError<$typ:ty> >) => {
-        $crate::jni::Nullable<::jni::objects::JThrowable<'local>>
-    };
-    (Option<BulkPolledStreamTerminationReason<$typ:ty> >) => {
-        $crate::jni::Nullable<::jni::objects::JObject<'local>>
-    };
-
-    (GrpcTestCases<$a:ty, $b:ty $(,)?>) => {
-        ::jni::objects::JObjectArray<'local>
-    };
-
-    // Derived types
-    (BridgeCopyBackupMediaItem) => {::jni::objects::JObject<'local>};
-    (BridgeCopyBackupMediaOutcome) => {::jni::objects::JObject<'local>};
-    (BridgeCopyBackupMediaResult) => {::jni::objects::JObject<'local>};
-    (BridgeDeleteBackupMediaItem) => {::jni::objects::JObject<'local>};
-    (BridgeMediaBackupInfo) => {::jni::objects::JObject<'local>};
-    (BridgeMessageBackupInfo) => {::jni::objects::JObject<'local>};
-    (CopyBackupMediaNextChunk) => {::jni::objects::JObject<'local>};
-    (DeleteBackupMediaNextChunk) => {::jni::objects::JObject<'local>};
-    (ListMediaResponse) => {::jni::objects::JObject<'local>};
-
-    // Testing derived types
-    (MySimpleTestEnum) => {::jni::objects::JObject<'local>};
-    (MyTestEnum) => {::jni::objects::JObject<'local>};
-    (MyTestPoint) => {::jni::objects::JObject<'local>};
-    (MyTestStruct) => {::jni::objects::JObject<'local>};
-    (TestStreamChunk) => {::jni::objects::JObject<'local>};
-
-    ( $handle:ty ) => {
-        $crate::jni::ObjectHandle
-    };
+#[cfg(feature = "metadata")]
+impl<T, U> NiceResultConverter for Option<T>
+where
+    Self: ResultTypeInfo<'static, ResultType = Nullable<U>>,
+    T: NiceResultConverter,
+    U: IsNullableReference,
+{
+    fn register_kt_result_converter(ctx: &mut KtMetadataContext) -> KtReturnConverter {
+        let non_optional = T::register_kt_result_converter(ctx);
+        KtReturnConverter {
+            nice_type: format!("{}?", non_optional.nice_type),
+            ffi_type: format!("{}?", non_optional.ffi_type),
+            converter_function: format!(
+                "({{ x: {}? -> x?.let {{ {}(it) }} }})",
+                non_optional.ffi_type, non_optional.converter_function
+            ),
+        }
+    }
 }

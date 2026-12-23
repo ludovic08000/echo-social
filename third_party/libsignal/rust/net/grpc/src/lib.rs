@@ -4,12 +4,15 @@
 //
 
 #![warn(clippy::unwrap_used)]
+#![allow(clippy::doc_overindented_list_items, clippy::doc_lazy_continuation)]
 
 pub mod proto {
     // Mirror the protobuf package structure so relative references work correctly.
     // We'll export org::signal::chat for a more flat interface elsewhere.
     mod org {
         pub(super) mod signal {
+            // The generated code shouldn't be held to strict clippy/rustdoc standards.
+            #[allow(rustdoc::bare_urls, clippy::style)]
             pub mod chat {
                 pub mod common {
                     tonic::include_proto!("org.signal.chat.common");
@@ -26,11 +29,41 @@ pub mod proto {
                 pub mod backup {
                     tonic::include_proto!("org.signal.chat.backup");
                 }
+                pub mod call_quality {
+                    tonic::include_proto!("org.signal.chat.calling.quality");
+                }
+                pub mod challenge {
+                    tonic::include_proto!("org.signal.chat.challenge");
+                }
+                pub mod credentials {
+                    tonic::include_proto!("org.signal.chat.credentials");
+                }
                 pub mod device {
                     tonic::include_proto!("org.signal.chat.device");
                 }
+                pub mod donations {
+                    tonic::include_proto!("org.signal.chat.donations");
+                }
+                pub mod keys {
+                    tonic::include_proto!("org.signal.chat.keys");
+                }
                 pub mod messages {
                     tonic::include_proto!("org.signal.chat.messages");
+                }
+                pub mod payments {
+                    tonic::include_proto!("org.signal.chat.payments");
+                }
+                pub mod profile {
+                    tonic::include_proto!("org.signal.chat.profile");
+                }
+                pub mod provisioning {
+                    tonic::include_proto!("org.signal.chat.provisioning");
+                }
+                pub mod purchase {
+                    tonic::include_proto!("org.signal.chat.purchase");
+                }
+                pub mod remote_configuration {
+                    tonic::include_proto!("org.signal.chat.remoteconfiguration");
                 }
 
                 // Not actually a proto, we just make sure to generate our helper file in the same place.
@@ -43,13 +76,21 @@ pub mod proto {
 
     pub use org::signal::chat;
 
+    // Key transparency is served by chat, but its protos are in their own top-level
+    // package rather than under org.signal.chat.
+    #[allow(clippy::style)]
+    pub mod kt_query {
+        tonic::include_proto!("kt_query");
+    }
+
+    #[allow(clippy::style)]
     pub mod textsecure {
         tonic::include_proto!("textsecure");
     }
 
     // These protos come directly from Google and their doc comments aren't necessarily valid Markdown.
     #[allow(
-        clippy::doc_overindented_list_items,
+        clippy::style,
         rustdoc::bare_urls,
         rustdoc::broken_intra_doc_links,
         rustdoc::invalid_html_tags
@@ -165,6 +206,22 @@ impl prost::Name for proto::chat::backup::BackupStreamClosed {
             proto::chat::backup::BackupStreamClosed::PACKAGE,
             ".",
             proto::chat::backup::BackupStreamClosed::NAME
+        )
+        .to_owned()
+    }
+}
+
+impl prost::Name for proto::chat::provisioning::ProvisioningSessionStreamClosed {
+    const NAME: &'static str = "ProvisioningSessionStreamClosed";
+    const PACKAGE: &'static str = "org.signal.chat.provisioning";
+
+    // See the note on `BackupStreamClosed` about the "type.googleapis.com" prefix.
+    fn type_url() -> String {
+        const_str::concat!(
+            "type.googleapis.com/",
+            proto::chat::provisioning::ProvisioningSessionStreamClosed::PACKAGE,
+            ".",
+            proto::chat::provisioning::ProvisioningSessionStreamClosed::NAME
         )
         .to_owned()
     }

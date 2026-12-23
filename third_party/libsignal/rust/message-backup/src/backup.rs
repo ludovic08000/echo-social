@@ -21,6 +21,7 @@ use crate::backup::call::{AdHocCall, CallError};
 use crate::backup::chat::chat_style::{CustomChatColor, CustomColorId};
 use crate::backup::chat::{ChatData, ChatError, ChatItemData, ChatItemError, PinOrder};
 use crate::backup::chat_folder::{ChatFolder, ChatFolderError};
+use crate::backup::favorite_sticker::{FavoriteStickerList, FavoriteStickerListError};
 use crate::backup::frame::{ChatId, RecipientId};
 use crate::backup::hashutil::{AssumedRandomInputHasher, HashBytesAllAtOnce};
 use crate::backup::method::{Lookup, LookupPair, Method};
@@ -41,6 +42,7 @@ mod account_data;
 mod call;
 mod chat;
 mod chat_folder;
+mod favorite_sticker;
 mod file;
 mod frame;
 mod hashutil;
@@ -92,8 +94,14 @@ pub struct PartialBackup<M: Method + ReferencedTypes> {
     chats: ChatsData<M>,
     ad_hoc_calls: M::List<AdHocCall<M::RecipientReference>>,
     sticker_packs: HashMap<StickerPackId, StickerPack<M>>,
+    hidden_sticker_packs: HashMap<StickerPackId, StickerPack<M>>,
+    favorite_stickers: Option<M::Value<FavoriteStickerList>>,
     notification_profiles: UnorderedList<NotificationProfile<M::RecipientReference>>,
     chat_folders: Vec<ChatFolder<M::RecipientReference>>,
+    /// The Self recipient, once it's been seen, for checks that need to know which recipient is us.
+    ///
+    /// If a backup has more than one, this is the first; that's reported as an error on completion.
+    self_recipient: Option<M::RecipientReference>,
     /// Stored here so PartialBackup can be the only context necessary for processing backup frames.
     unusual_timestamp_tracker: RefCell<UnusualTimestampTracker>,
 }
@@ -106,6 +114,8 @@ pub struct CompletedBackup<M: Method + ReferencedTypes> {
     chats: ChatsData<M>,
     ad_hoc_calls: M::List<AdHocCall<M::RecipientReference>>,
     sticker_packs: HashMap<StickerPackId, StickerPack<M>>,
+    hidden_sticker_packs: HashMap<StickerPackId, StickerPack<M>>,
+    favorite_stickers: Option<M::Value<FavoriteStickerList>>,
     notification_profiles: UnorderedList<NotificationProfile<M::RecipientReference>>,
     chat_folders: Vec<ChatFolder<M::RecipientReference>>,
 }
@@ -210,6 +220,8 @@ pub enum CompletionError {
     DuplicateSelfRecipient(RecipientId, RecipientId),
     /// {0:?} and {1:?} both represent the release notes channel
     DuplicateReleaseNotesRecipient(RecipientId, RecipientId),
+    /// {0:?} and {1:?} both represent the deleted contact placeholder
+    DuplicateDeletedContactRecipient(RecipientId, RecipientId),
 }
 
 impl<M: Method + ReferencedTypes> TryFrom<PartialBackup<M>> for CompletedBackup<M> {
@@ -223,8 +235,11 @@ impl<M: Method + ReferencedTypes> TryFrom<PartialBackup<M>> for CompletedBackup<
             chats,
             ad_hoc_calls,
             sticker_packs,
+            hidden_sticker_packs,
+            favorite_stickers,
             notification_profiles,
             chat_folders,
+            self_recipient: _,
             unusual_timestamp_tracker: _,
         } = value;
 
@@ -251,6 +266,8 @@ impl<M: Method + ReferencedTypes> TryFrom<PartialBackup<M>> for CompletedBackup<
             chats,
             ad_hoc_calls,
             sticker_packs,
+            hidden_sticker_packs,
+            favorite_stickers,
             notification_profiles,
             chat_folders,
         })
@@ -365,6 +382,7 @@ impl<M: Method + ReferencedTypes> CompletedBackup<M> {
         );
         let mut self_recipient = None;
         let mut release_notes_recipient = None;
+        let mut deleted_contact_recipient = None;
         let mut call_link_root_keys =
             AssumedRandomInputHasher::map_with_capacity::<HashBytesAllAtOnce<&[u8]>, RecipientId>(
                 recipients
@@ -433,6 +451,13 @@ impl<M: Method + ReferencedTypes> CompletedBackup<M> {
                     }
                     release_notes_recipient = Some(id);
                 }
+                MinimalRecipientData::DeletedContact => {
+                    if let Some(previous) = deleted_contact_recipient {
+                        let [id1, id2] = sort_recipient_ids(previous, id);
+                        return Err(CompletionError::DuplicateDeletedContactRecipient(id1, id2));
+                    }
+                    deleted_contact_recipient = Some(id);
+                }
                 MinimalRecipientData::CallLink { root_key } => {
                     insert_or_error(
                         &mut call_link_root_keys,
@@ -488,6 +513,10 @@ pub enum ValidationError {
     CallError(#[from] CallFrameError),
     /// {0}
     StickerError(#[from] StickerError),
+    /// multiple FavoriteStickerList frames found
+    MultipleFavoriteStickerLists,
+    /// {0}
+    FavoriteStickerList(#[from] FavoriteStickerListError),
     /// {0}
     NotificationProfileError(#[from] NotificationProfileError),
     /// {0}
@@ -525,8 +554,17 @@ pub enum StickerError {
     InvalidId,
     /// multiple sticker packs for ID {0:?}
     DuplicateId(StickerPackId),
+    /// pack {0:?} is both installed and hidden
+    InstalledAndHidden(StickerPackId),
     /// for pack {0:?}: {1}
     PackError(StickerPackId, StickerPackError),
+}
+
+/// Which [`proto::Frame`] item a sticker pack came from.
+#[derive(Copy, Clone, Debug)]
+enum StickerPackKind {
+    Installed,
+    Hidden,
 }
 
 trait WithId {
@@ -665,8 +703,11 @@ impl<M: Method + ReferencedTypes> PartialBackup<M> {
             chats: Default::default(),
             ad_hoc_calls: Default::default(),
             sticker_packs: Default::default(),
+            hidden_sticker_packs: Default::default(),
+            favorite_stickers: None,
             notification_profiles: Default::default(),
             chat_folders: Default::default(),
+            self_recipient: None,
             unusual_timestamp_tracker,
         })
     }
@@ -683,9 +724,13 @@ impl<M: Method + ReferencedTypes> PartialBackup<M> {
             FrameItem::Recipient(recipient) => self.add_recipient(recipient).map_err(Into::into),
             FrameItem::Chat(chat) => self.add_chat(chat).map_err(Into::into),
             FrameItem::ChatItem(chat_item) => self.add_chat_item(chat_item),
-            FrameItem::StickerPack(sticker_pack) => {
-                self.add_sticker_pack(sticker_pack).map_err(Into::into)
-            }
+            FrameItem::InstalledStickerPack(sticker_pack) => self
+                .add_sticker_pack(sticker_pack, StickerPackKind::Installed)
+                .map_err(Into::into),
+            FrameItem::HiddenStickerPack(sticker_pack) => self
+                .add_sticker_pack(sticker_pack, StickerPackKind::Hidden)
+                .map_err(Into::into),
+            FrameItem::FavoriteStickerList(list) => self.add_favorite_sticker_list(list),
             FrameItem::AdHocCall(call) => self.add_ad_hoc_call(call).map_err(Into::into),
             FrameItem::NotificationProfile(notification_profile) => {
                 self.add_notification_profile(notification_profile)
@@ -730,7 +775,10 @@ impl<M: Method + ReferencedTypes> PartialBackup<M> {
         match self.recipients.entry(id) {
             intmap::Entry::Occupied(_) => Err(err_with_id(RecipientError::DuplicateRecipient)),
             intmap::Entry::Vacant(v) => {
-                let _ = v.insert(recipient.into());
+                let data: &M::RecipientData = v.insert(recipient.into());
+                if self.self_recipient.is_none() && data.as_ref().is_self() {
+                    self.self_recipient = Some(M::recipient_reference(&id, data).clone());
+                }
                 Ok(())
             }
         }
@@ -764,25 +812,52 @@ impl<M: Method + ReferencedTypes> PartialBackup<M> {
                 )
             })?;
 
-        Ok(self.chats.add_chat_item(chat_id, chat_item_data)?)
+        Ok(self
+            .chats
+            .add_chat_item(chat_id, chat_item_data, self.self_recipient.as_ref())?)
     }
 
-    fn add_sticker_pack(&mut self, sticker_pack: proto::StickerPack) -> Result<(), StickerError> {
+    fn add_sticker_pack(
+        &mut self,
+        sticker_pack: proto::StickerPack,
+        kind: StickerPackKind,
+    ) -> Result<(), StickerError> {
         let id = sticker_pack
             .packId
             .as_slice()
             .try_into()
             .map_err(|_| StickerError::InvalidId)?;
+
+        let (packs, other_packs) = match kind {
+            StickerPackKind::Installed => (&mut self.sticker_packs, &self.hidden_sticker_packs),
+            StickerPackKind::Hidden => (&mut self.hidden_sticker_packs, &self.sticker_packs),
+        };
+        if other_packs.contains_key(&id) {
+            return Err(StickerError::InstalledAndHidden(id));
+        }
+
         let pack =
             StickerPack::try_from(sticker_pack).map_err(|e| StickerError::PackError(id, e))?;
 
-        match self.sticker_packs.entry(id) {
+        match packs.entry(id) {
             hash_map::Entry::Occupied(_) => Err(StickerError::DuplicateId(id)),
             hash_map::Entry::Vacant(v) => {
                 v.insert(pack);
                 Ok(())
             }
         }
+    }
+
+    fn add_favorite_sticker_list(
+        &mut self,
+        list: proto::FavoriteStickerList,
+    ) -> Result<(), ValidationError> {
+        if self.favorite_stickers.is_some() {
+            return Err(ValidationError::MultipleFavoriteStickerLists);
+        }
+        let list = list.try_into_with(self)?;
+        self.favorite_stickers = Some(M::value(list));
+        Ok(())
     }
 
     fn add_notification_profile(
@@ -825,6 +900,7 @@ impl<M: Method + ReferencedTypes> ChatsData<M> {
         &mut self,
         chat_id: ChatId,
         mut item: ChatItemData<M>,
+        self_recipient: Option<&M::RecipientReference>,
     ) -> Result<(), ChatFrameError> {
         let Self {
             chat_items_count,
@@ -846,8 +922,12 @@ impl<M: Method + ReferencedTypes> ChatsData<M> {
             .get_mut(chat_id)
             .ok_or_else(|| wrap_error(ChatItemError::NoChatForItem))?;
 
-        item.validate_chat_recipient(&chat_data.recipient, &chat_data.cached_recipient_info)
-            .map_err(wrap_error)?;
+        item.validate_chat_recipient(
+            &chat_data.recipient,
+            &chat_data.cached_recipient_info,
+            self_recipient,
+        )
+        .map_err(wrap_error)?;
 
         item.total_chat_item_order_index = *chat_items_count;
 
@@ -1206,6 +1286,111 @@ mod test {
         );
     }
 
+    fn sticker_pack_frame(kind: StickerPackKind, pack: proto::StickerPack) -> FrameItem {
+        match kind {
+            StickerPackKind::Installed => FrameItem::InstalledStickerPack(pack),
+            StickerPackKind::Hidden => FrameItem::HiddenStickerPack(pack),
+        }
+    }
+
+    #[test_case(StickerPackKind::Installed, StickerPackKind::Installed
+        => matches Err(StickerError::DuplicateId(_));
+        "installed twice")]
+    #[test_case(StickerPackKind::Hidden, StickerPackKind::Hidden
+        => matches Err(StickerError::DuplicateId(_));
+        "hidden twice")]
+    #[test_case(StickerPackKind::Installed, StickerPackKind::Hidden
+        => matches Err(StickerError::InstalledAndHidden(_));
+        "installed then hidden")]
+    #[test_case(StickerPackKind::Hidden, StickerPackKind::Installed
+        => matches Err(StickerError::InstalledAndHidden(_));
+        "hidden then installed")]
+    fn sticker_pack_same_id(
+        first: StickerPackKind,
+        second: StickerPackKind,
+    ) -> Result<(), StickerError> {
+        let mut partial = ValidateOnly::empty();
+        partial
+            .add_frame_item(sticker_pack_frame(first, proto::StickerPack::test_data()))
+            .expect("accepts first");
+        match partial.add_frame_item(sticker_pack_frame(second, proto::StickerPack::test_data())) {
+            Ok(()) => Ok(()),
+            Err(ValidationError::StickerError(e)) => Err(e),
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+
+    #[test_case(StickerPackKind::Installed, StickerPackKind::Hidden; "installed then hidden")]
+    #[test_case(StickerPackKind::Hidden, StickerPackKind::Installed; "hidden then installed")]
+    fn sticker_pack_installed_and_hidden_checked_before_key(
+        first: StickerPackKind,
+        second: StickerPackKind,
+    ) {
+        let mut partial = ValidateOnly::empty();
+        partial
+            .add_frame_item(sticker_pack_frame(first, proto::StickerPack::test_data()))
+            .expect("accepts first");
+        assert_matches!(
+            partial.add_frame_item(sticker_pack_frame(
+                second,
+                proto::StickerPack {
+                    packKey: vec![],
+                    ..proto::StickerPack::test_data()
+                },
+            )),
+            Err(ValidationError::StickerError(StickerError::InstalledAndHidden(id)))
+                if id == proto::StickerPack::TEST_ID
+        );
+    }
+
+    #[test]
+    fn accepts_distinct_installed_and_hidden_sticker_packs() {
+        const HIDDEN_ID_BYTES: [u8; 16] = [0x33; 16];
+        let mut partial = ValidateOnly::empty();
+        let installed_id = proto::StickerPack::TEST_ID;
+        let hidden_id = StickerPackId::try_from(HIDDEN_ID_BYTES.as_slice()).expect("valid");
+
+        partial
+            .add_frame_item(FrameItem::InstalledStickerPack(
+                proto::StickerPack::test_data(),
+            ))
+            .expect("accepts installed pack");
+        partial
+            .add_frame_item(FrameItem::HiddenStickerPack(proto::StickerPack {
+                packId: HIDDEN_ID_BYTES.into(),
+                ..proto::StickerPack::test_data()
+            }))
+            .expect("accepts hidden pack with a different ID");
+
+        assert_eq!(
+            partial.sticker_packs.keys().collect::<Vec<_>>(),
+            [&installed_id]
+        );
+        assert_eq!(
+            partial.hidden_sticker_packs.keys().collect::<Vec<_>>(),
+            [&hidden_id]
+        );
+    }
+
+    #[test_case(ValidateOnly::empty())]
+    #[test_case(Store::empty())]
+    fn rejects_multiple_favorite_sticker_lists<M: Method + ReferencedTypes>(
+        mut partial: PartialBackup<M>,
+    ) {
+        partial
+            .add_frame_item(FrameItem::FavoriteStickerList(
+                proto::FavoriteStickerList::test_data(),
+            ))
+            .expect("accepts first list");
+
+        assert_matches!(
+            partial.add_frame_item(FrameItem::FavoriteStickerList(
+                proto::FavoriteStickerList::default()
+            )),
+            Err(ValidationError::MultipleFavoriteStickerLists)
+        );
+    }
+
     #[test]
     fn chat_item_order() {
         let mut partial = Store::empty();
@@ -1346,6 +1531,7 @@ mod test {
             (CompletionError::DuplicateCallLinkRootKey, proto::recipient::Destination::CallLink(proto::CallLink::test_data())),
             (CompletionError::DuplicateSelfRecipient, proto::recipient::Destination::Self_(Default::default())),
             (CompletionError::DuplicateReleaseNotesRecipient, proto::recipient::Destination::ReleaseNotes(Default::default())),
+            (CompletionError::DuplicateDeletedContactRecipient, proto::recipient::Destination::DeletedContact(Default::default())),
         ]
     )]
     fn duplicate_non_contact_recipient<M: Method + ReferencedTypes>(

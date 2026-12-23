@@ -9,6 +9,7 @@ fn main() {
     const SERVICE_PROTOS: &[&str] = &[
         "proto/google/rpc/error_details.proto",
         "proto/google/rpc/status.proto",
+        "proto/org/signal/chat/PlaintextProfileData.proto",
         "proto/org/signal/chat/account.proto",
         "proto/org/signal/chat/attachments.proto",
         "proto/org/signal/chat/backups.proto",
@@ -19,16 +20,22 @@ fn main() {
         "proto/org/signal/chat/device.proto",
         "proto/org/signal/chat/donations.proto",
         "proto/org/signal/chat/keys.proto",
+        "proto/org/signal/chat/login_purchase.proto",
         "proto/org/signal/chat/messages.proto",
         "proto/org/signal/chat/one_time_donations.proto",
         "proto/org/signal/chat/payments.proto",
         "proto/org/signal/chat/product_configuration.proto",
         "proto/org/signal/chat/profile.proto",
+        "proto/org/signal/chat/provisioning.proto",
         "proto/org/signal/chat/remote_configuration.proto",
         "proto/org/signal/chat/subscriptions.proto",
+        "proto/KeyTransparencyService.proto",
         "proto/TextSecure.proto",
     ];
     println!("cargo:rerun-if-changed=proto/");
+    for proto in SERVICE_PROTOS {
+        println!("cargo:rerun-if-changed={proto}");
+    }
 
     let mut config = tonic_prost_build::Config::new();
     let fds = config
@@ -49,6 +56,26 @@ fn main() {
         .type_attribute(
             ".org.signal.chat.messages.GetMessagesResponse.response",
             "#[expect(clippy::large_enum_variant)]",
+        )
+        // Same here: the other variant is PermissionDenied, an empty message, so boxing would only
+        // add an allocation to the path we actually care about.
+        .type_attribute(
+            ".kt_query.SearchResponseV2.response",
+            "#[expect(clippy::large_enum_variant)]",
+        )
+        .type_attribute(
+            ".kt_query.MonitorResponseV2.response",
+            "#[expect(clippy::large_enum_variant)]",
+        )
+        // Similarly, fetching subscription information is likely to be done by active subscribers.
+        .type_attribute(
+            ".org.signal.chat.purchase.GetSubscriptionInformationResponse.response",
+            "#[expect(clippy::large_enum_variant)]",
+        )
+        // Lets tests iterate every capability the server knows about.
+        .type_attribute(
+            ".org.signal.chat.common.DeviceCapability",
+            "#[derive(::strum::EnumIter)]",
         )
         .compile_fds_with_config(fds, config)
         .expect("can generate code");

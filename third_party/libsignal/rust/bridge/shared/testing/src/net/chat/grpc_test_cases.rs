@@ -142,7 +142,7 @@ impl<Req, Resp> GrpcTestCases<Req, Resp> {
         value: impl IntoIterator<
             Item = GrpcTestCase<
                 impl Into<Req>,
-                impl prost::Message,
+                Vec<u8>,
                 http::Response<BodyWithTrailers>,
                 impl Into<Resp>,
             >,
@@ -173,7 +173,7 @@ impl<Req, Resp> GrpcTestCases<Req, Resp> {
                             method,
                             request: request.into(),
                             response: response.into(),
-                            request_grpc: request_grpc.encode_to_vec(),
+                            request_grpc,
                             response_grpc: GrpcTestCaseBridgedResponse(body),
                         }
                     },
@@ -181,22 +181,18 @@ impl<Req, Resp> GrpcTestCases<Req, Resp> {
                 .collect(),
         )
     }
-}
 
-impl<
-    RequestInto: Into<Request>,
-    Request,
-    RequestGrpc: prost::Message,
-    ResponseGrpc: prost::Message,
-    ResponseInto: Into<Response>,
-    Response,
-> From<Vec<GrpcTestCase<RequestInto, RequestGrpc, ResponseGrpc, ResponseInto>>>
-    for GrpcTestCases<Request, Response>
-{
-    fn from(
-        value: Vec<GrpcTestCase<RequestInto, RequestGrpc, ResponseGrpc, ResponseInto>>,
+    pub fn from_iter(
+        input: impl IntoIterator<
+            Item = GrpcTestCase<
+                impl Into<Req>,
+                impl prost::Message,
+                impl prost::Message,
+                impl Into<Resp>,
+            >,
+        >,
     ) -> Self {
-        Self::from_generalized_test_cases(value.into_iter().map(
+        Self::from_generalized_test_cases(input.into_iter().map(
             |GrpcTestCase {
                  name,
                  method,
@@ -217,12 +213,29 @@ impl<
                     name,
                     method,
                     request,
-                    request_grpc,
+                    request_grpc: request_grpc.encode_to_vec(),
                     response_grpc: http::Response::new(full_body),
                     response,
                 }
             },
         ))
+    }
+}
+
+impl<
+    RequestInto: Into<Request>,
+    Request,
+    RequestGrpc: prost::Message,
+    ResponseGrpc: prost::Message,
+    ResponseInto: Into<Response>,
+    Response,
+> From<Vec<GrpcTestCase<RequestInto, RequestGrpc, ResponseGrpc, ResponseInto>>>
+    for GrpcTestCases<Request, Response>
+{
+    fn from(
+        value: Vec<GrpcTestCase<RequestInto, RequestGrpc, ResponseGrpc, ResponseInto>>,
+    ) -> Self {
+        Self::from_iter(value)
     }
 }
 

@@ -8,7 +8,8 @@ name = "libsignal-ffi-impl"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 
 [lints]
 workspace = true
@@ -35,6 +36,7 @@ libsignal-net = { workspace = true }
 libsignal-net-chat = { workspace = true }
 libsignal-protocol = { workspace = true }
 signal-media = { workspace = true }
+zkgroup = { workspace = true }
 
 hex = { workspace = true }
 log = { workspace = true }

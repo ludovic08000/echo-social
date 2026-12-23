@@ -44,7 +44,8 @@ increases to the minimum supported tools versions.
 ### Toolchain Installation
 
 To build anything in this repository you must have [Rust](https://rust-lang.org) installed, as well
-as recent versions of Clang, libclang, [CMake](https://cmake.org), Make, protoc, Python (3.9+), and git.
+as recent versions of Clang, libclang, [CMake](https://cmake.org), Make, protoc, Python (3.11+),
+and git.
 
 #### Linux/Debian
 
@@ -66,7 +67,7 @@ $ bin/mac_setup.sh
 
 ### First Build and Test
 
-The build currently uses a specific version of the Rust nightly compiler, which
+The build currently uses a specific version of the Rust stable compiler, which
 will be downloaded automatically by cargo. To build and test the basic protocol
 libraries:
 
@@ -85,7 +86,7 @@ Eventually, you may find that you need some additional Rust tools like `taplo` f
 
 You should always install any Rust tools you need that may affect the build from cargo rather than from your system
 package manager (e.g. `apt` or `brew`). Package managers sometimes contain outdated versions of these tools that can break
-the build with incompatibility issues (especially cbindgen).
+the build with incompatibility issues.
 
 To install the main Rust extra dependencies matching the versions we use, you can run the following commands:
 
@@ -140,8 +141,8 @@ $ cd java
 $ make
 ```
 
-When exposing new APIs to Java, you will need to run `rust/bridge/jni/bin/gen_java_decl.py` in
-addition to rebuilding. This requires installing the `cbindgen` Rust tool, as detailed above.
+When exposing new APIs to Java, you will need to run `cargo run -p libsignal-jni-native_kt` (or
+`just generate-jni`) in addition to rebuilding.
 
 ### Use as a library
 
@@ -199,18 +200,19 @@ To learn about the Swift build process see [``swift/README.md``](swift/)
 You'll need Node installed to build. If you have [nvm][], you can run `nvm use` to select an
 appropriate version automatically.
 
-We use `npm` as our package manager, and a Python script to control building the Rust library, accessible as `npm run build`.
+We use `pnpm` as our package manager, and a Python script to control building the Rust library, accessible as `pnpm run build`.
 
 ```shell
 $ cd node
 $ nvm use
-$ npm install
-$ npm run build
-$ npm run tsc
-$ npm run test
+$ npm install -g pnpm  # or use `npx pnpm`
+$ pnpm install
+$ pnpm run build
+$ pnpm run tsc
+$ pnpm run test
 ```
 
-When testing changes locally, you can use `npm run build` to do an incremental rebuild of the Rust library. Alternately, `npm run build-with-debug-level-logs` will rebuild without filtering out debug- and verbose-level logs.
+When testing changes locally, you can use `pnpm run build` to do an incremental rebuild of the Rust library. Alternately, `pnpm run build-with-debug-level-logs` will rebuild without filtering out debug- and verbose-level logs.
 
 When exposing new APIs to Node, you will need to run `just generate-node` in
 addition to rebuilding.
@@ -221,8 +223,10 @@ addition to rebuilding.
 
 Signal publishes the NPM package `@signalapp/libsignal-client` for its own use, including native
 libraries for Windows, macOS, and Debian-flavored Linux. Both x64 and arm64 builds are included for
-all three platforms, but the arm64 builds for Windows and Linux are considered experimental, since
-there are no official builds of Signal for those architectures.
+all three platforms.
+
+To use the client testing APIs, set `LIBSIGNAL_TESTING=1` in your environment. If you are packaging
+an app for distribution, you may want to omit the client testing libraries in testing/prebuilds.
 
 ### Testing a local build with Signal-Desktop
 
